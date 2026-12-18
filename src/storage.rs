@@ -72,6 +72,8 @@ impl Storage {
         guard.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -4000;
              CREATE TABLE IF NOT EXISTS bookmarks (
                  url TEXT PRIMARY KEY,
                  title TEXT NOT NULL,
@@ -409,31 +411,55 @@ impl Storage {
         if trimmed.is_empty() || limit == 0 {
             return Vec::new();
         }
+        let Ok(guard) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let pat = like_pattern(trimmed);
         let mut results = Vec::with_capacity(limit);
         let mut seen = HashSet::new();
 
-        for b in self.list_bookmarks(trimmed, limit) {
-            if seen.insert(b.url.clone()) {
-                results.push(Suggestion {
-                    kind: SuggestionKind::Bookmark,
-                    title: if b.title.is_empty() { b.url.clone() } else { b.title },
-                    url: b.url,
-                });
-                if results.len() >= limit {
-                    return results;
+        if let Ok(mut stmt) = guard.prepare(
+            "SELECT url, title FROM bookmarks
+             WHERE title LIKE ?1 ESCAPE '\\' OR url LIKE ?1 ESCAPE '\\'
+             ORDER BY created_at DESC LIMIT ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![pat, limit as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (url, title) in rows.flatten() {
+                    if seen.insert(url.clone()) {
+                        results.push(Suggestion {
+                            kind: SuggestionKind::Bookmark,
+                            title: if title.is_empty() { url.clone() } else { title },
+                            url,
+                        });
+                        if results.len() >= limit {
+                            return results;
+                        }
+                    }
                 }
             }
         }
 
-        for h in self.search_history(trimmed, limit) {
-            if seen.insert(h.url.clone()) {
-                results.push(Suggestion {
-                    kind: SuggestionKind::History,
-                    title: if h.title.is_empty() { h.url.clone() } else { h.title },
-                    url: h.url,
-                });
-                if results.len() >= limit {
-                    return results;
+        if let Ok(mut stmt) = guard.prepare(
+            "SELECT url, title FROM history
+             WHERE title LIKE ?1 ESCAPE '\\' OR url LIKE ?1 ESCAPE '\\'
+             ORDER BY visit_count DESC, last_visited DESC LIMIT ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![pat, limit as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (url, title) in rows.flatten() {
+                    if seen.insert(url.clone()) {
+                        results.push(Suggestion {
+                            kind: SuggestionKind::History,
+                            title: if title.is_empty() { url.clone() } else { title },
+                            url,
+                        });
+                        if results.len() >= limit {
+                            return results;
+                        }
+                    }
                 }
             }
         }

@@ -3,7 +3,7 @@ use crate::clipboard::set_clipboard_text;
 use crate::companion::{
     CompanionCommand, CompanionServer, CompanionSnapshot, CompanionTab, WM_HAYABUSA_COMPANION_CMD,
 };
-use crate::config::{AppConfig, PerformanceProfile, TabLayout, ThemeMode};
+use crate::config::{AppConfig, LiteMode, PerformanceProfile, TabLayout, ThemeMode};
 use crate::downloader::{DownloadManager, DownloadStatus, WM_HAYABUSA_DOWNLOAD_UPDATE};
 use crate::extension::{
     ChromeTabInfo, ExtBridgeMessage, ExtensionManager, build_popup_chrome_bridge_js,
@@ -44,8 +44,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, EndPaint, FF_SWISS, HBRUSH, HDC, HFONT,
-    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SetBkColor, SetTextColor,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC, DeleteObject, EndPaint, FF_SWISS, HBITMAP, HBRUSH,
+    HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkColor,
+    SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
@@ -153,6 +154,7 @@ impl BrowserApp {
             )
         };
 
+        adblock.set_lite_mode(config.lite_level);
         adblock.set_eco_media_mode(config.eco_media_mode);
         let app = Rc::new(RefCell::new(Self {
             config,
@@ -351,6 +353,7 @@ pub struct BrowserWindow {
     pub download_bar_open: bool,
     pub bookmarks_bar_visible: bool,
     pub bookmark_bar_items: Vec<BookmarkBarEntry>,
+    pub active_url_bookmarked: bool,
     pending_translations: Arc<Mutex<Vec<(TabId, TranslateOutput)>>>,
     pending_gm_xhr: Arc<Mutex<Vec<(TabId, u64, GmXhrResponse)>>>,
     pending_cws_installs: Arc<Mutex<Vec<Result<String, String>>>>,
@@ -367,6 +370,11 @@ pub struct BrowserWindow {
     pub cached_layout: UiLayout,
     pub edit_brush: HBRUSH,
     pub suppress_edit_sync: bool,
+    pub backbuf_dc: HDC,
+    pub backbuf_bmp: HBITMAP,
+    pub backbuf_old_bmp: HGDIOBJ,
+    pub backbuf_w: i32,
+    pub backbuf_h: i32,
 }
 
 impl BrowserWindow {
@@ -382,6 +390,9 @@ impl BrowserWindow {
         let bookmark_bar_items = get_storage()
             .map(|st| st.list_bookmark_bar_items(24))
             .unwrap_or_default();
+        let active_url_bookmarked = get_storage()
+            .map(|st| st.is_bookmarked(&initial_url))
+            .unwrap_or(false);
         let bm_count = bookmark_bar_items.len();
         Self {
             hwnd: HWND::default(),
@@ -407,6 +418,7 @@ impl BrowserWindow {
             download_bar_open: false,
             bookmarks_bar_visible,
             bookmark_bar_items,
+            active_url_bookmarked,
             pending_translations: Arc::new(Mutex::new(Vec::new())),
             pending_gm_xhr: Arc::new(Mutex::new(Vec::new())),
             pending_cws_installs: Arc::new(Mutex::new(Vec::new())),
@@ -434,7 +446,31 @@ impl BrowserWindow {
             ),
             edit_brush,
             suppress_edit_sync: false,
+            backbuf_dc: HDC::default(),
+            backbuf_bmp: HBITMAP::default(),
+            backbuf_old_bmp: HGDIOBJ::default(),
+            backbuf_w: 0,
+            backbuf_h: 0,
         }
+    }
+
+    pub(crate) fn release_backbuffer(&mut self) {
+        unsafe {
+            if !self.backbuf_dc.is_invalid() {
+                if !self.backbuf_old_bmp.is_invalid() {
+                    SelectObject(self.backbuf_dc, self.backbuf_old_bmp);
+                    self.backbuf_old_bmp = HGDIOBJ::default();
+                }
+                if !self.backbuf_bmp.is_invalid() {
+                    let _ = DeleteObject(self.backbuf_bmp.into());
+                    self.backbuf_bmp = HBITMAP::default();
+                }
+                let _ = DeleteDC(self.backbuf_dc);
+                self.backbuf_dc = HDC::default();
+            }
+        }
+        self.backbuf_w = 0;
+        self.backbuf_h = 0;
     }
 
     fn init_controls(&mut self, hinstance: HINSTANCE, font: HFONT, font_small: HFONT) {
@@ -681,6 +717,9 @@ impl BrowserWindow {
             let _ = SetWindowTextW(self.edit_hwnd, PCWSTR(wide.as_ptr()));
         }
         self.suppress_edit_sync = false;
+        self.active_url_bookmarked = get_storage()
+            .map(|st| st.is_bookmarked(url))
+            .unwrap_or(false);
         self.update_window_title();
     }
 
@@ -1394,11 +1433,25 @@ impl BrowserWindow {
     }
 
     fn refresh_bookmarks_bar(win_rc: &Rc<RefCell<BrowserWindow>>) {
-        let items = get_storage()
-            .map(|st| st.list_bookmark_bar_items(24))
-            .unwrap_or_default();
+        let (items, active_bm) = {
+            let active_url = win_rc
+                .borrow()
+                .tabs
+                .active_tab()
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            if let Some(st) = get_storage() {
+                (
+                    st.list_bookmark_bar_items(24),
+                    st.is_bookmarked(&active_url),
+                )
+            } else {
+                (Vec::new(), false)
+            }
+        };
         let mut w = win_rc.borrow_mut();
         w.bookmark_bar_items = items;
+        w.active_url_bookmarked = active_bm;
         w.relayout();
         w.repaint();
     }
@@ -1981,10 +2034,10 @@ impl BrowserWindow {
                             app.config.performance_profile,
                             app.config.custom_perf.clone(),
                             app.adblock.is_eco_media_mode(),
-                            app.adblock.is_lite_mode(),
+                            app.adblock.lite_mode(),
                         )
                     } else {
-                        (PerformanceProfile::Balanced, Default::default(), false, false)
+                        (PerformanceProfile::Balanced, Default::default(), false, LiteMode::Off)
                     }
                 });
                 popup.show(anchor, prof, custom, eco_media, lite_mode, theme);
@@ -2008,8 +2061,8 @@ impl BrowserWindow {
                 Self::refresh_performance_popup(win_rc);
                 return;
             }
-            PerformancePopupAction::ToggleLiteMode => {
-                Self::toggle_lite_mode(win_rc);
+            PerformancePopupAction::SetLiteMode(mode) => {
+                Self::set_lite_mode(win_rc, mode);
                 Self::refresh_performance_popup(win_rc);
                 return;
             }
@@ -2031,7 +2084,7 @@ impl BrowserWindow {
             let mut app = app_rc.borrow_mut();
             match action {
                 PerformancePopupAction::ToggleEcoMedia
-                | PerformancePopupAction::ToggleLiteMode
+                | PerformancePopupAction::SetLiteMode(_)
                 | PerformancePopupAction::RestartNow => {}
                 PerformancePopupAction::SelectProfile(p) => {
                     app.config.performance_profile = p;
@@ -2087,7 +2140,7 @@ impl BrowserWindow {
                 app.config.performance_profile,
                 app.config.custom_perf.clone(),
                 app.adblock.is_eco_media_mode(),
-                app.adblock.is_lite_mode(),
+                app.adblock.lite_mode(),
             ))
         });
         if let Some((prof, custom, eco_media, lite_mode)) = info {
@@ -2896,19 +2949,23 @@ impl BrowserWindow {
         }
     }
 
-    fn toggle_lite_mode(win_rc: &Rc<RefCell<BrowserWindow>>) {
+    fn set_lite_mode(win_rc: &Rc<RefCell<BrowserWindow>>, mode: LiteMode) {
         APP_CTX.with(|cell| {
             let b = cell.borrow();
             let Some(app_rc) = b.as_ref() else {
                 return;
             };
             let mut app = app_rc.borrow_mut();
-            let active = app.adblock.toggle_lite_mode();
-            app.config.lite_mode = active;
+            app.adblock.set_lite_mode(mode);
+            app.config.lite_level = mode;
+            app.config.lite_mode = mode != LiteMode::Off;
         });
         Self::sync_resource_filters(win_rc);
         {
             let w = win_rc.borrow();
+            for wv in w.webviews.values() {
+                wv.apply_lite_mode(mode);
+            }
             if let Some(t) = w.tabs.active_tab() {
                 if let Some(wv) = w.webviews.get(&t.id) {
                     wv.reload();
@@ -2916,6 +2973,21 @@ impl BrowserWindow {
             }
             w.repaint();
         }
+    }
+
+    fn toggle_lite_mode(win_rc: &Rc<RefCell<BrowserWindow>>) {
+        let next = APP_CTX.with(|cell| {
+            let b = cell.borrow();
+            let Some(app_rc) = b.as_ref() else {
+                return LiteMode::Off;
+            };
+            let app = app_rc.borrow();
+            match app.adblock.lite_mode() {
+                LiteMode::Off => LiteMode::EcoSave,
+                LiteMode::EcoSave | LiteMode::UltraNoJs => LiteMode::Off,
+            }
+        });
+        Self::set_lite_mode(win_rc, next);
     }
 
     fn toggle_eco_media_mode(win_rc: &Rc<RefCell<BrowserWindow>>) {
@@ -3496,6 +3568,7 @@ unsafe extern "system" fn window_proc(
                         for wv in w.webviews.values() {
                             wv.set_visible(false);
                         }
+                        w.release_backbuffer();
                         trim_process_working_set();
                         return LRESULT(0);
                     }
@@ -3620,7 +3693,7 @@ unsafe extern "system" fn window_proc(
                     }
                     (HFONT::default(), HFONT::default())
                 });
-                if let Ok(w) = win_rc.try_borrow() {
+                if let Ok(mut w) = win_rc.try_borrow_mut() {
                     w.paint(hdc, width, height, font_ui, font_small);
                 }
                 unsafe {
@@ -4045,6 +4118,7 @@ unsafe extern "system" fn window_proc(
                     }
                     w.edit_brush = HBRUSH::default();
                 }
+                w.release_backbuffer();
             }
             return LRESULT(0);
         }

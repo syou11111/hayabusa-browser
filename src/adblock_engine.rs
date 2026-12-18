@@ -1,17 +1,39 @@
+use crate::config::LiteMode;
 use crate::navigation::is_third_party;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AdblockService {
-    lite_mode: Arc<AtomicBool>,
+    lite_level: Arc<AtomicU8>,
     eco_media: Arc<AtomicBool>,
+}
+
+fn encode_lite(mode: LiteMode) -> u8 {
+    match mode {
+        LiteMode::Off => 0,
+        LiteMode::EcoSave => 1,
+        LiteMode::UltraNoJs => 2,
+    }
+}
+
+fn decode_lite(v: u8) -> LiteMode {
+    match v {
+        1 => LiteMode::EcoSave,
+        2 => LiteMode::UltraNoJs,
+        _ => LiteMode::Off,
+    }
 }
 
 impl AdblockService {
     pub fn new(_enabled: bool, lite_mode: bool, _whitelist: Vec<String>) -> Self {
+        let initial = if lite_mode {
+            LiteMode::EcoSave
+        } else {
+            LiteMode::Off
+        };
         Self {
-            lite_mode: Arc::new(AtomicBool::new(lite_mode)),
+            lite_level: Arc::new(AtomicU8::new(encode_lite(initial))),
             eco_media: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -48,13 +70,28 @@ impl AdblockService {
         false
     }
 
-    pub fn is_lite_mode(&self) -> bool {
-        self.lite_mode.load(Ordering::Relaxed)
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn lite_mode(&self) -> LiteMode {
+        decode_lite(self.lite_level.load(Ordering::Relaxed))
     }
 
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn set_lite_mode(&self, mode: LiteMode) {
+        self.lite_level.store(encode_lite(mode), Ordering::Relaxed);
+    }
+
+    pub fn is_lite_mode(&self) -> bool {
+        self.lite_mode() != LiteMode::Off
+    }
+
+    #[allow(dead_code)]
     pub fn toggle_lite_mode(&self) -> bool {
-        let prev = self.lite_mode.fetch_xor(true, Ordering::Relaxed);
-        !prev
+        let next = match self.lite_mode() {
+            LiteMode::Off => LiteMode::EcoSave,
+            LiteMode::EcoSave | LiteMode::UltraNoJs => LiteMode::Off,
+        };
+        self.set_lite_mode(next);
+        next != LiteMode::Off
     }
 
     #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -89,6 +126,67 @@ impl AdblockService {
             _ => false,
         }
     }
+}
+
+/// Returns a scriptlet for `LiteMode::EcoSave` that disables CSS animations, WebGL,
+/// and throttles `requestAnimationFrame` while keeping core site JavaScript working.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn lite_save_script() -> &'static str {
+    r#"(function() {
+  if (window.__hbLiteSaveInstalled) return;
+  window.__hbLiteSaveInstalled = true;
+
+  const isLite = () => window.__hbLiteSave === true;
+
+  // Disable WebGL contexts to save GPU & memory
+  try {
+    const origGetCtx = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, attrs) {
+      if (isLite() && typeof type === "string" && /webgl/i.test(type)) {
+        return null;
+      }
+      return origGetCtx.call(this, type, attrs);
+    };
+  } catch {}
+
+  // Throttle requestAnimationFrame to ~10fps when EcoSave is active
+  try {
+    const origRaf = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = function(cb) {
+      if (isLite()) {
+        return window.setTimeout(() => cb(performance.now()), 100);
+      }
+      return origRaf(cb);
+    };
+  } catch {}
+
+  function injectCss() {
+    if (!isLite() || document.getElementById("hb-lite-save-css")) return;
+    const target = document.head || document.documentElement;
+    if (!target) return;
+    const style = document.createElement("style");
+    style.id = "hb-lite-save-css";
+    style.textContent = `
+      *, *::before, *::after {
+        animation-duration: 0s !important;
+        animation-delay: 0s !important;
+        transition-duration: 0s !important;
+        transition-delay: 0s !important;
+        scroll-behavior: auto !important;
+      }
+      video, audio {
+        display: none !important;
+      }
+    `;
+    target.appendChild(style);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", injectCss, { once: true });
+  } else {
+    injectCss();
+  }
+})();"#
 }
 
 /// Returns a lightweight, debounced document-start scriptlet that reduces video/audio/image
@@ -277,5 +375,21 @@ mod tests {
         assert!(js.contains("loading"));
         assert!(js.contains("srcset"));
         assert!(js.contains("WeakSet"));
+    }
+
+    #[test]
+    fn lite_mode_enum_and_save_script() {
+        let svc = AdblockService::new(false, false, Vec::new());
+        assert_eq!(svc.lite_mode(), LiteMode::Off);
+        svc.set_lite_mode(LiteMode::UltraNoJs);
+        assert_eq!(svc.lite_mode(), LiteMode::UltraNoJs);
+        assert!(svc.is_lite_mode());
+        assert!(!svc.toggle_lite_mode());
+        assert_eq!(svc.lite_mode(), LiteMode::Off);
+
+        let js = lite_save_script();
+        assert!(js.contains("webgl"));
+        assert!(js.contains("animation-duration"));
+        assert!(js.contains("requestAnimationFrame"));
     }
 }

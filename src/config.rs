@@ -48,6 +48,20 @@ impl ThemeMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum LiteMode {
+    Off,
+    EcoSave,
+    UltraNoJs,
+}
+
+impl Default for LiteMode {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PerformanceProfile {
     Balanced,
     UltraLight,
@@ -98,6 +112,7 @@ pub struct AppConfig {
     pub suspend_after_secs: u64,
     pub adblock_enabled: bool,
     pub lite_mode: bool,
+    pub lite_level: LiteMode,
     pub eco_media_mode: bool,
     pub bookmarks_bar_visible: bool,
     pub performance_profile: PerformanceProfile,
@@ -118,6 +133,7 @@ impl Default for AppConfig {
             suspend_after_secs: 60,
             adblock_enabled: true,
             lite_mode: false,
+            lite_level: LiteMode::Off,
             eco_media_mode: false,
             bookmarks_bar_visible: true,
             performance_profile: PerformanceProfile::Balanced,
@@ -171,7 +187,12 @@ impl AppConfig {
         let path = Self::config_path();
         if let Ok(content) = fs::read_to_string(&path) {
             match toml::from_str::<Self>(&content) {
-                Ok(cfg) => return cfg,
+                Ok(mut cfg) => {
+                    if cfg.lite_mode && cfg.lite_level == LiteMode::Off {
+                        cfg.lite_level = LiteMode::EcoSave;
+                    }
+                    return cfg;
+                }
                 Err(err) => {
                     eprintln!("[Hayabusa config] Failed to parse {}: {err}", path.display());
                 }

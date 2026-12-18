@@ -2,7 +2,7 @@ use super::{
     PERF_CLASS, WM_HAYABUSA_PERFORMANCE_ACTION, draw_rect_border, draw_text, ensure_popup_classes,
     fill_rect,
 };
-use crate::config::{CustomPerfOptions, PerformanceProfile, ThemeMode};
+use crate::config::{CustomPerfOptions, LiteMode, PerformanceProfile, ThemeMode};
 use crate::ui::hit_test::Rect;
 use crate::ui::theme::Palette;
 use std::cell::RefCell;
@@ -40,7 +40,7 @@ const PERF_H: i32 = 446 + ECO_Y_OFF;
 #[derive(Debug, Clone)]
 pub enum PerformancePopupAction {
     ToggleEcoMedia,
-    ToggleLiteMode,
+    SetLiteMode(LiteMode),
     SelectProfile(PerformanceProfile),
     CycleRendererLimit,
     ToggleProcessPerSite,
@@ -56,6 +56,7 @@ pub enum PerformancePopupAction {
 enum PerfHover {
     None,
     EcoToggle(usize),
+    LiteDropdownOpt(usize),
     Profile(usize),
     CustomRow(usize),
     SaveArgsBtn,
@@ -70,7 +71,8 @@ struct PerfState {
     profile: PerformanceProfile,
     custom: CustomPerfOptions,
     eco_media: bool,
-    lite_mode: bool,
+    lite_mode: LiteMode,
+    lite_dropdown_open: bool,
     hover: PerfHover,
     tracking: bool,
     visible: bool,
@@ -148,7 +150,8 @@ impl PerformancePopup {
             profile: PerformanceProfile::Balanced,
             custom: CustomPerfOptions::default(),
             eco_media: false,
-            lite_mode: false,
+            lite_mode: LiteMode::Off,
+            lite_dropdown_open: false,
             hover: PerfHover::None,
             tracking: false,
             visible: false,
@@ -178,7 +181,7 @@ impl PerformancePopup {
         profile: PerformanceProfile,
         custom: CustomPerfOptions,
         eco_media: bool,
-        lite_mode: bool,
+        lite_mode: LiteMode,
         theme: ThemeMode,
     ) {
         let (hwnd, edit_hwnd, extra_text) = {
@@ -215,13 +218,14 @@ impl PerformancePopup {
         profile: PerformanceProfile,
         custom: CustomPerfOptions,
         eco_media: bool,
-        lite_mode: bool,
+        lite_mode: LiteMode,
         theme: ThemeMode,
     ) {
         self.update(profile, custom, eco_media, lite_mode, theme);
         let (hwnd, owner, edit_hwnd) = {
             let mut st = self.state.borrow_mut();
             st.visible = true;
+            st.lite_dropdown_open = false;
             st.hover = PerfHover::None;
             (st.hwnd, st.owner_hwnd, st.extra_edit)
         };
@@ -269,6 +273,11 @@ fn eco_toggle_rect(idx: usize) -> Rect {
     Rect::new(12, top, PERF_W - 12, top + 26)
 }
 
+fn lite_dropdown_opt_rect(idx: usize) -> Rect {
+    let top = 96 + idx as i32 * 26;
+    Rect::new(PERF_W - 260, top, PERF_W - 12, top + 26)
+}
+
 fn profile_row_rect(idx: usize) -> Rect {
     let top = 40 + ECO_Y_OFF + idx as i32 * 36;
     Rect::new(12, top, PERF_W - 12, top + 32)
@@ -287,7 +296,14 @@ fn restart_btn_rect() -> Rect {
     Rect::new(PERF_W - 134, PERF_H - 40, PERF_W - 14, PERF_H - 10)
 }
 
-fn hit_test_perf(x: i32, y: i32) -> PerfHover {
+fn hit_test_perf(x: i32, y: i32, dropdown_open: bool) -> PerfHover {
+    if dropdown_open {
+        for i in 0..3 {
+            if lite_dropdown_opt_rect(i).contains(x, y) {
+                return PerfHover::LiteDropdownOpt(i);
+            }
+        }
+    }
     for i in 0..2 {
         if eco_toggle_rect(i).contains(x, y) {
             return PerfHover::EcoToggle(i);
@@ -384,10 +400,10 @@ pub(super) unsafe extern "system" fn perf_window_proc(
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let hover = hit_test_perf(x, y);
             let st_opt = PERF_BY_HWND.with(|m| m.borrow().get(&(hwnd.0 as isize)).cloned());
             if let Some(rc) = st_opt {
                 let mut st = rc.borrow_mut();
+                let hover = hit_test_perf(x, y, st.lite_dropdown_open);
                 if !st.tracking {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -424,13 +440,24 @@ pub(super) unsafe extern "system" fn perf_window_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let hit = hit_test_perf(x, y);
             let st_opt = PERF_BY_HWND.with(|m| m.borrow().get(&(hwnd.0 as isize)).cloned());
             if let Some(rc) = st_opt {
                 let mut st = rc.borrow_mut();
+                let hit = hit_test_perf(x, y, st.lite_dropdown_open);
+                if matches!(hit, PerfHover::EcoToggle(1)) {
+                    st.lite_dropdown_open = !st.lite_dropdown_open;
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
+                let was_open = st.lite_dropdown_open;
+                st.lite_dropdown_open = false;
                 let action = match hit {
+                    PerfHover::LiteDropdownOpt(0) => Some(PerformancePopupAction::SetLiteMode(LiteMode::Off)),
+                    PerfHover::LiteDropdownOpt(1) => Some(PerformancePopupAction::SetLiteMode(LiteMode::EcoSave)),
+                    PerfHover::LiteDropdownOpt(2) => Some(PerformancePopupAction::SetLiteMode(LiteMode::UltraNoJs)),
                     PerfHover::EcoToggle(0) => Some(PerformancePopupAction::ToggleEcoMedia),
-                    PerfHover::EcoToggle(1) => Some(PerformancePopupAction::ToggleLiteMode),
                     PerfHover::Profile(0) => Some(PerformancePopupAction::SelectProfile(PerformanceProfile::Balanced)),
                     PerfHover::Profile(1) => Some(PerformancePopupAction::SelectProfile(PerformanceProfile::UltraLight)),
                     PerfHover::Profile(2) => Some(PerformancePopupAction::SelectProfile(PerformanceProfile::Speed)),
@@ -454,6 +481,10 @@ pub(super) unsafe extern "system" fn perf_window_proc(
                     drop(st);
                     unsafe {
                         let _ = PostMessageW(Some(owner), WM_HAYABUSA_PERFORMANCE_ACTION, WPARAM(0), LPARAM(0));
+                    }
+                } else if was_open {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
             }
@@ -513,14 +544,12 @@ fn paint_perf(st: &PerfState) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        let eco_items = [
-            ("🌿 エコ画質モード (480p・AV1回避・低解像度画像)", st.eco_media),
-            ("⚡ 軽量モード (画像・動画・フォントをブロック)", st.lite_mode),
-        ];
-        for (i, (label, active)) in eco_items.iter().enumerate() {
-            let r = eco_toggle_rect(i);
-            let hovered = st.hover == PerfHover::EcoToggle(i);
-            let bg = if *active {
+        // Row 0: Eco Media toggle
+        {
+            let r = eco_toggle_rect(0);
+            let active = st.eco_media;
+            let hovered = st.hover == PerfHover::EcoToggle(0);
+            let bg = if active {
                 pal.tab_active
             } else if hovered {
                 pal.tab_hover
@@ -528,23 +557,66 @@ fn paint_perf(st: &PerfState) {
                 pal.surface
             };
             fill_rect(hdc, r, bg);
-            draw_rect_border(hdc, r, if *active { pal.accent } else { pal.border });
+            draw_rect_border(hdc, r, if active { pal.accent } else { pal.border });
             SelectObject(hdc, st.font_small.into());
             draw_text(
                 hdc,
-                label,
+                "🌿 エコ画質モード (480p・AV1回避・低解像度画像)",
                 Rect::new(r.left + 8, r.top, r.right - 64, r.bottom),
-                if *active { pal.accent } else { pal.text },
+                if active { pal.accent } else { pal.text },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             let badge = Rect::new(r.right - 56, r.top + 3, r.right - 6, r.bottom - 3);
-            fill_rect(hdc, badge, if *active { pal.tab_active } else { pal.bg });
-            draw_rect_border(hdc, badge, if *active { pal.accent } else { pal.border });
+            fill_rect(hdc, badge, if active { pal.tab_active } else { pal.bg });
+            draw_rect_border(hdc, badge, if active { pal.accent } else { pal.border });
             draw_text(
                 hdc,
-                on_off(*active),
+                on_off(active),
                 badge,
-                if *active { pal.accent } else { pal.text_muted },
+                if active { pal.accent } else { pal.text_muted },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        // Row 1: Lite Mode dropdown selector
+        {
+            let r = eco_toggle_rect(1);
+            let active = st.lite_mode != LiteMode::Off;
+            let hovered = st.hover == PerfHover::EcoToggle(1) || st.lite_dropdown_open;
+            let bg = if active {
+                pal.tab_active
+            } else if hovered {
+                pal.tab_hover
+            } else {
+                pal.surface
+            };
+            fill_rect(hdc, r, bg);
+            draw_rect_border(
+                hdc,
+                r,
+                if active || st.lite_dropdown_open { pal.accent } else { pal.border },
+            );
+            SelectObject(hdc, st.font_small.into());
+            draw_text(
+                hdc,
+                "⚡ 軽量モード（クリックでプルダウン選択）",
+                Rect::new(r.left + 8, r.top, r.right - 122, r.bottom),
+                if active { pal.accent } else { pal.text },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            let dd_label = match st.lite_mode {
+                LiteMode::Off => "OFF ▼",
+                LiteMode::EcoSave => "省エネ ▼",
+                LiteMode::UltraNoJs => "JS完全OFF ▼",
+            };
+            let badge = Rect::new(r.right - 114, r.top + 3, r.right - 6, r.bottom - 3);
+            fill_rect(hdc, badge, if active { pal.tab_active } else { pal.bg });
+            draw_rect_border(hdc, badge, if active { pal.accent } else { pal.border });
+            draw_text(
+                hdc,
+                dd_label,
+                badge,
+                if active { pal.accent } else { pal.text_muted },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         }
@@ -685,6 +757,40 @@ fn paint_perf(st: &PerfState) {
             pal.accent,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
+
+        // Render Lite Mode dropdown overlay last so it appears above profile rows
+        if st.lite_dropdown_open {
+            let opts = [
+                (LiteMode::Off, "OFF（通常表示）"),
+                (LiteMode::EcoSave, "省エネ（画像・動画・アニメ・WebGL停止）"),
+                (LiteMode::UltraNoJs, "超高速（JS完全OFF・テキスト閲覧特化）"),
+            ];
+            let box_r = Rect::new(PERF_W - 260, 96, PERF_W - 12, 96 + 3 * 26);
+            fill_rect(hdc, box_r, pal.surface);
+            for (i, (mode, txt)) in opts.iter().enumerate() {
+                let r = lite_dropdown_opt_rect(i);
+                let sel = st.lite_mode == *mode;
+                let hov = st.hover == PerfHover::LiteDropdownOpt(i);
+                let bg = if hov {
+                    pal.tab_hover
+                } else if sel {
+                    pal.tab_active
+                } else {
+                    pal.surface
+                };
+                fill_rect(hdc, r, bg);
+                SelectObject(hdc, st.font_small.into());
+                let mark = if sel { "✓ " } else { "   " };
+                draw_text(
+                    hdc,
+                    &format!("{mark}{txt}"),
+                    Rect::new(r.left + 6, r.top, r.right - 6, r.bottom),
+                    if sel { pal.accent } else { pal.text },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+            draw_rect_border(hdc, box_r, pal.accent);
+        }
 
         let _ = BitBlt(hdc_screen, 0, 0, w, h, Some(hdc), 0, 0, SRCCOPY);
         SelectObject(hdc, old_bmp);

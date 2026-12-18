@@ -158,6 +158,23 @@ const COMMANDS: &[CommandDef] = &[
     },
 ];
 
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        return hb
+            .windows(nb.len())
+            .any(|w| w.iter().zip(nb).all(|(&a, &b)| a.to_ascii_lowercase() == b));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 pub fn build_palette_items(
     query: &str,
     tabs: &[TabMeta],
@@ -170,8 +187,8 @@ pub fn build_palette_items(
     // 1. Open tabs
     for (idx, tab) in tabs.iter().enumerate() {
         if q.is_empty()
-            || tab.title.to_ascii_lowercase().contains(&q)
-            || tab.url.to_ascii_lowercase().contains(&q)
+            || contains_ascii_icase(&tab.title, &q)
+            || contains_ascii_icase(&tab.url, &q)
         {
             items.push(PaletteItem {
                 kind: PaletteItemKind::Tab(idx),
@@ -192,8 +209,8 @@ pub fn build_palette_items(
     // 2. Commands
     for def in COMMANDS {
         if q.is_empty()
-            || def.title.to_ascii_lowercase().contains(&q)
-            || def.keywords.to_ascii_lowercase().contains(&q)
+            || contains_ascii_icase(def.title, &q)
+            || contains_ascii_icase(def.keywords, &q)
         {
             items.push(PaletteItem {
                 kind: PaletteItemKind::Command(def.cmd),

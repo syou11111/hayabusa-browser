@@ -52,6 +52,7 @@ fn main() {
         config.lite_mode,
         config.adblock_whitelist.clone(),
     );
+    adblock.set_lite_mode(config.lite_level);
     adblock.spawn_background_update();
 
     let storage = Storage::open(&db_path()).unwrap_or_else(|_| {

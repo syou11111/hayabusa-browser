@@ -1,4 +1,5 @@
 use crate::adblock_engine::AdblockService;
+use crate::config::LiteMode;
 use crate::tab_manager::TabId;
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -166,6 +167,7 @@ pub struct TabWebView {
     pub core3: Option<ICoreWebView2_3>,
     resource_filter_active: Cell<bool>,
     eco_script_registered: Cell<bool>,
+    lite_script_registered: Cell<bool>,
 }
 
 const RESOURCE_FILTER_CONTEXTS: &[COREWEBVIEW2_WEB_RESOURCE_CONTEXT] = &[
@@ -268,9 +270,11 @@ impl TabWebView {
             let core = controller.CoreWebView2()?;
             let core3 = core.cast::<ICoreWebView2_3>().ok();
 
+            let lite_at_boot = adblock.lite_mode();
             if let Ok(settings) = core.Settings() {
                 let _ = settings.SetAreDefaultContextMenusEnabled(true);
                 let _ = settings.SetIsStatusBarEnabled(false);
+                let _ = settings.SetIsScriptEnabled(lite_at_boot != LiteMode::UltraNoJs);
             }
             if let Ok(core13) = core.cast::<ICoreWebView2_13>() {
                 if let Ok(profile) = core13.Profile() {
@@ -291,6 +295,12 @@ impl TabWebView {
                 let _ = core.AddScriptToExecuteOnDocumentCreated(w!("window.__hbEcoMedia = true;"), None);
                 let eco_script = HSTRING::from(crate::adblock_engine::eco_media_script());
                 let _ = core.AddScriptToExecuteOnDocumentCreated(&eco_script, None);
+            }
+            let lite_script_boot = lite_at_boot == LiteMode::EcoSave;
+            if lite_script_boot {
+                let _ = core.AddScriptToExecuteOnDocumentCreated(w!("window.__hbLiteSave = true;"), None);
+                let lite_script = HSTRING::from(crate::adblock_engine::lite_save_script());
+                let _ = core.AddScriptToExecuteOnDocumentCreated(&lite_script, None);
             }
 
             let cached_source_url = Rc::new(RefCell::new(initial_url.to_string()));
@@ -641,6 +651,7 @@ impl TabWebView {
                 core3,
                 resource_filter_active: Cell::new(filter_needed),
                 eco_script_registered: Cell::new(eco_at_boot),
+                lite_script_registered: Cell::new(lite_script_boot),
             };
             if !visible {
                 view.set_memory_usage_low(true);
@@ -708,6 +719,28 @@ impl TabWebView {
         } else {
             "window.__hbEcoMedia = false;"
         });
+    }
+
+    pub fn apply_lite_mode(&self, mode: LiteMode) {
+        unsafe {
+            if let Ok(settings) = self.core.Settings() {
+                let _ = settings.SetIsScriptEnabled(mode != LiteMode::UltraNoJs);
+            }
+            if mode == LiteMode::EcoSave && !self.lite_script_registered.get() {
+                let lite_script = HSTRING::from(crate::adblock_engine::lite_save_script());
+                let _ = self
+                    .core
+                    .AddScriptToExecuteOnDocumentCreated(&lite_script, None);
+                self.lite_script_registered.set(true);
+            }
+        }
+        if mode != LiteMode::UltraNoJs {
+            self.execute_script_fire_and_forget(if mode == LiteMode::EcoSave {
+                "window.__hbLiteSave = true;"
+            } else {
+                "window.__hbLiteSave = false;"
+            });
+        }
     }
 
     pub fn focus(&self) {

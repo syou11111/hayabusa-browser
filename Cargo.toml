@@ -45,6 +45,7 @@ webkit2gtk = { version = "2.0", features = ["v2_40"] }
 
 [profile.release]
 opt-level = "s"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = true

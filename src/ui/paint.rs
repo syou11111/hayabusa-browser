@@ -7,17 +7,16 @@ use crate::ui::win32_helpers::{
     draw_button, draw_dot, draw_hline, draw_nav_button, draw_rect_border, draw_text, draw_vline,
     fill_rect,
 };
-use crate::ui::window::{BrowserWindow, adblock_badge_state, get_downloader, get_storage};
+use crate::ui::window::{BrowserWindow, adblock_badge_state, get_downloader};
 use crate::config::TabLayout;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, HDC, HFONT, SRCCOPY, SelectObject,
-    SetBkMode, TRANSPARENT,
+    DT_SINGLELINE, DT_VCENTER, HDC, HFONT, SRCCOPY, SelectObject, SetBkMode, TRANSPARENT,
 };
 
 impl BrowserWindow {
     pub(crate) fn paint(
-        &self,
+        &mut self,
         hdc_screen: HDC,
         width: i32,
         height: i32,
@@ -25,14 +24,23 @@ impl BrowserWindow {
         font_small: HFONT,
     ) {
         let p = Palette::for_mode(self.theme);
-        let ui = &self.cached_layout;
 
         unsafe {
-            let mem_dc = CreateCompatibleDC(Some(hdc_screen));
-            let bmp = CreateCompatibleBitmap(hdc_screen, width, height);
-            let old_bmp = SelectObject(mem_dc, bmp.into());
+            if self.backbuf_dc.is_invalid() || self.backbuf_w != width || self.backbuf_h != height {
+                self.release_backbuffer();
+                let dc = CreateCompatibleDC(Some(hdc_screen));
+                let bmp = CreateCompatibleBitmap(hdc_screen, width, height);
+                let old_bmp = SelectObject(dc, bmp.into());
+                SetBkMode(dc, TRANSPARENT);
+                self.backbuf_dc = dc;
+                self.backbuf_bmp = bmp;
+                self.backbuf_old_bmp = old_bmp;
+                self.backbuf_w = width;
+                self.backbuf_h = height;
+            }
+            let ui = &self.cached_layout;
+            let mem_dc = self.backbuf_dc;
             let old_font = SelectObject(mem_dc, font_ui.into());
-            SetBkMode(mem_dc, TRANSPARENT);
 
             // Fill chrome background
             fill_rect(mem_dc, Rect::new(0, 0, width, height), p.bg);
@@ -253,9 +261,7 @@ impl BrowserWindow {
             draw_rect_border(mem_dc, ui.address_box_rect, p.border);
 
             // Bookmark star button
-            let is_bookmarked = get_storage()
-                .map(|st| st.is_bookmarked(active_url))
-                .unwrap_or(false);
+            let is_bookmarked = self.active_url_bookmarked;
             let bm_bg = if self.hover_target == HitTarget::Bookmark {
                 p.tab_hover
             } else {
@@ -541,9 +547,6 @@ impl BrowserWindow {
 
             let _ = BitBlt(hdc_screen, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
             SelectObject(mem_dc, old_font);
-            SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(mem_dc);
         }
     }
 }

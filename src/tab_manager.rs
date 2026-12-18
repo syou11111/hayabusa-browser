@@ -292,7 +292,12 @@ impl WindowTabs {
             .map(|(_, t)| t)
             .collect();
 
-        candidates.sort_by_key(|t| t.last_active);
+        if candidates.len() > excess {
+            candidates.select_nth_unstable_by_key(excess - 1, |t| t.last_active);
+            candidates[..excess].sort_by_key(|t| t.last_active);
+        } else {
+            candidates.sort_by_key(|t| t.last_active);
+        }
         candidates.into_iter().take(excess).map(|t| t.id).collect()
     }
 }
