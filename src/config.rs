@@ -114,6 +114,7 @@ pub struct AppConfig {
     pub lite_mode: bool,
     pub lite_level: LiteMode,
     pub eco_media_mode: bool,
+    pub gpu_enabled: bool,
     pub bookmarks_bar_visible: bool,
     pub performance_profile: PerformanceProfile,
     pub custom_perf: CustomPerfOptions,
@@ -135,6 +136,7 @@ impl Default for AppConfig {
             lite_mode: false,
             lite_level: LiteMode::Off,
             eco_media_mode: false,
+            gpu_enabled: true,
             bookmarks_bar_visible: true,
             performance_profile: PerformanceProfile::Balanced,
             custom_perf: CustomPerfOptions::default(),
@@ -246,12 +248,22 @@ impl AppConfig {
         match self.performance_profile {
             PerformanceProfile::Balanced => {
                 args.push("--renderer-process-limit=4".to_string());
+                args.push("--disable-speech-api".to_string());
+                disabled_features.push("SpareRendererForSitePerProcess");
+                if self.eco_media_mode {
+                    args.push("--enable-low-end-device-mode".to_string());
+                    args.push(
+                        "--js-flags=\"--optimize_for_size --max-old-space-size=512\"".to_string(),
+                    );
+                }
             }
             PerformanceProfile::UltraLight => {
                 args.push("--renderer-process-limit=2".to_string());
                 args.push("--process-per-site".to_string());
                 args.push("--enable-low-end-device-mode".to_string());
-                args.push("--js-flags=\"--optimize_for_size\"".to_string());
+                args.push(
+                    "--js-flags=\"--optimize_for_size --max-old-space-size=384\"".to_string(),
+                );
                 args.push("--disable-speech-api".to_string());
                 args.push("--disable-print-preview".to_string());
                 args.push("--disable-spell-checking".to_string());
@@ -259,7 +271,15 @@ impl AppConfig {
                 disabled_features.push("SpareRendererForSitePerProcess");
                 disabled_features.push("BackForwardCache");
             }
-            PerformanceProfile::Speed => {}
+            PerformanceProfile::Speed => {
+                if self.eco_media_mode {
+                    args.push("--enable-low-end-device-mode".to_string());
+                    args.push(
+                        "--js-flags=\"--optimize_for_size --max-old-space-size=512\"".to_string(),
+                    );
+                    disabled_features.push("SpareRendererForSitePerProcess");
+                }
+            }
             PerformanceProfile::Custom => {
                 let c = &self.custom_perf;
                 if c.renderer_limit > 0 {
@@ -285,6 +305,11 @@ impl AppConfig {
                     args.push(extra.to_string());
                 }
             }
+        }
+
+        if !self.gpu_enabled {
+            args.push("--disable-gpu".to_string());
+            args.push("--disable-gpu-compositing".to_string());
         }
 
         args.push(format!("--disable-features={}", disabled_features.join(",")));
@@ -315,6 +340,13 @@ mod tests {
         cfg.performance_profile = PerformanceProfile::Speed;
         let speed = cfg.build_browser_args();
         assert!(!speed.contains("--renderer-process-limit"));
+        assert!(!speed.contains("--disable-gpu"));
+
+        cfg.gpu_enabled = false;
+        let no_gpu = cfg.build_browser_args();
+        assert!(no_gpu.contains("--disable-gpu"));
+        assert!(no_gpu.contains("--disable-gpu-compositing"));
+        cfg.gpu_enabled = true;
 
         cfg.performance_profile = PerformanceProfile::Custom;
         cfg.custom_perf = CustomPerfOptions {

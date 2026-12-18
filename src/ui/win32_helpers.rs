@@ -1,17 +1,96 @@
 use crate::ui::hit_test::Rect;
 use crate::ui::theme::Palette;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
     DrawTextW, Ellipse, FillRect, FrameRect, HDC, LineTo, MoveToEx, PS_SOLID, SelectObject,
     SetTextColor,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
+    ProcessPowerThrottling, SetProcessInformation, SetProcessWorkingSetSize,
+};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+
+fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    let mut pairs = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return Vec::new();
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+
+    let mut result = Vec::new();
+    let mut frontier = vec![root_pid];
+    while let Some(parent) = frontier.pop() {
+        for &(pid, ppid) in &pairs {
+            if ppid == parent && pid != root_pid && !result.contains(&pid) {
+                result.push(pid);
+                frontier.push(pid);
+            }
+        }
+    }
+    result
+}
 
 pub fn trim_process_working_set() {
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        for pid in collect_descendant_pids(GetCurrentProcessId()) {
+            if let Ok(handle) = OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            ) {
+                let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+pub fn set_process_tree_eco_qos(enabled: bool) {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if enabled {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    let size = std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32;
+    let ptr = &state as *const PROCESS_POWER_THROTTLING_STATE as *const std::ffi::c_void;
+    unsafe {
+        let _ = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, ptr, size);
+        for pid in collect_descendant_pids(GetCurrentProcessId()) {
+            if let Ok(handle) = OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            ) {
+                let _ = SetProcessInformation(handle, ProcessPowerThrottling, ptr, size);
+                let _ = CloseHandle(handle);
+            }
+        }
     }
 }
 

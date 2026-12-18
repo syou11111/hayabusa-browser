@@ -25,7 +25,9 @@ use crate::ui::popup::{
     WM_HAYABUSA_QR_STOP, WM_HAYABUSA_USERSCRIPT_ACTION,
 };
 use crate::ui::theme::Palette;
-use crate::ui::win32_helpers::{get_xy, read_edit_text, trim_process_working_set};
+use crate::ui::win32_helpers::{
+    get_xy, read_edit_text, set_process_tree_eco_qos, trim_process_working_set,
+};
 use crate::userscript::{
     GmWebMessage, GmXhrResponse, UserscriptManager, constant_time_eq, execute_gm_xhr,
     is_allowed_web_url, same_http_origin,
@@ -56,8 +58,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CallWindowProcW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, ES_AUTOHSCROLL, ES_LEFT, GWLP_WNDPROC, GetClientRect,
-    HICON, HMENU, IDC_ARROW, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW,
+    DestroyWindow, ES_AUTOHSCROLL, ES_LEFT, GWLP_WNDPROC, GetClientRect, GetForegroundWindow,
+    HICON, HMENU, IDC_ARROW, IMAGE_ICON, IsIconic, KillTimer, LR_SHARED, LoadCursorW,
     LoadImageW, MoveWindow, PostMessageW, PostQuitMessage,
     RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR,
@@ -2027,7 +2029,7 @@ impl BrowserWindow {
             if is_vis {
                 popup.hide();
             } else {
-                let (prof, custom, eco_media, lite_mode) = APP_CTX.with(|cell| {
+                let (prof, custom, eco_media, lite_mode, gpu_enabled) = APP_CTX.with(|cell| {
                     if let Some(app_rc) = cell.borrow().as_ref() {
                         let app = app_rc.borrow();
                         (
@@ -2035,12 +2037,13 @@ impl BrowserWindow {
                             app.config.custom_perf.clone(),
                             app.adblock.is_eco_media_mode(),
                             app.adblock.lite_mode(),
+                            app.config.gpu_enabled,
                         )
                     } else {
-                        (PerformanceProfile::Balanced, Default::default(), false, LiteMode::Off)
+                        (PerformanceProfile::Balanced, Default::default(), false, LiteMode::Off, true)
                     }
                 });
-                popup.show(anchor, prof, custom, eco_media, lite_mode, theme);
+                popup.show(anchor, prof, custom, eco_media, lite_mode, gpu_enabled, theme);
             }
         }
     }
@@ -2086,6 +2089,9 @@ impl BrowserWindow {
                 PerformancePopupAction::ToggleEcoMedia
                 | PerformancePopupAction::SetLiteMode(_)
                 | PerformancePopupAction::RestartNow => {}
+                PerformancePopupAction::ToggleGpuEnabled => {
+                    app.config.gpu_enabled = !app.config.gpu_enabled;
+                }
                 PerformancePopupAction::SelectProfile(p) => {
                     app.config.performance_profile = p;
                 }
@@ -2141,15 +2147,16 @@ impl BrowserWindow {
                 app.config.custom_perf.clone(),
                 app.adblock.is_eco_media_mode(),
                 app.adblock.lite_mode(),
+                app.config.gpu_enabled,
             ))
         });
-        if let Some((prof, custom, eco_media, lite_mode)) = info {
+        if let Some((prof, custom, eco_media, lite_mode, gpu_enabled)) = info {
             let (popup_opt, theme) = {
                 let w = win_rc.borrow();
                 (w.performance_popup.clone(), w.theme)
             };
             if let Some(popup) = popup_opt {
-                popup.update(prof, custom, eco_media, lite_mode, theme);
+                popup.update(prof, custom, eco_media, lite_mode, gpu_enabled, theme);
             }
         }
     }
@@ -3064,20 +3071,37 @@ impl BrowserWindow {
     }
 
     fn run_memory_maintenance(win_rc: &Rc<RefCell<BrowserWindow>>) {
-        let (max_loaded, suspend_secs) = APP_CTX.with(|cell| {
+        let (max_loaded, suspend_secs, eco_media) = APP_CTX.with(|cell| {
             cell.borrow()
                 .as_ref()
                 .map(|a| {
-                    let cfg = &a.borrow().config;
+                    let app = a.borrow();
+                    let cfg = &app.config;
+                    let eco = app.adblock.is_eco_media_mode();
                     if cfg.performance_profile == PerformanceProfile::UltraLight {
-                        (cfg.max_loaded_tabs.min(4), cfg.suspend_after_secs.min(25))
+                        (cfg.max_loaded_tabs.min(4), cfg.suspend_after_secs.min(25), eco)
                     } else {
-                        (cfg.max_loaded_tabs, cfg.suspend_after_secs)
+                        (cfg.max_loaded_tabs, cfg.suspend_after_secs, eco)
                     }
                 })
-                .unwrap_or((6, 60))
+                .unwrap_or((6, 60, false))
         });
 
+        let hwnd = win_rc.borrow().hwnd;
+        let is_inactive = unsafe { IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd };
+        let low_power = eco_media || is_inactive;
+
+        {
+            let w = win_rc.borrow();
+            if let Some(active_id) = w.tabs.active_tab().map(|t| t.id) {
+                if let Some(wv) = w.webviews.get(&active_id) {
+                    wv.set_memory_usage_low(low_power);
+                }
+            }
+        }
+        set_process_tree_eco_qos(low_power);
+
+        let mut trimmed = false;
         let to_discard = win_rc.borrow().tabs.select_tabs_to_discard(max_loaded);
         if !to_discard.is_empty() {
             let mut w = win_rc.borrow_mut();
@@ -3089,6 +3113,10 @@ impl BrowserWindow {
                 }
             }
             w.repaint();
+            trim_process_working_set();
+            trimmed = true;
+        }
+        if is_inactive && !trimmed {
             trim_process_working_set();
         }
 

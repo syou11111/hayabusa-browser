@@ -34,13 +34,14 @@ thread_local! {
 }
 
 const PERF_W: i32 = 460;
-const ECO_Y_OFF: i32 = 78;
+const ECO_Y_OFF: i32 = 108;
 const PERF_H: i32 = 446 + ECO_Y_OFF;
 
 #[derive(Debug, Clone)]
 pub enum PerformancePopupAction {
     ToggleEcoMedia,
     SetLiteMode(LiteMode),
+    ToggleGpuEnabled,
     SelectProfile(PerformanceProfile),
     CycleRendererLimit,
     ToggleProcessPerSite,
@@ -72,6 +73,7 @@ struct PerfState {
     custom: CustomPerfOptions,
     eco_media: bool,
     lite_mode: LiteMode,
+    gpu_enabled: bool,
     lite_dropdown_open: bool,
     hover: PerfHover,
     tracking: bool,
@@ -151,6 +153,7 @@ impl PerformancePopup {
             custom: CustomPerfOptions::default(),
             eco_media: false,
             lite_mode: LiteMode::Off,
+            gpu_enabled: true,
             lite_dropdown_open: false,
             hover: PerfHover::None,
             tracking: false,
@@ -182,6 +185,7 @@ impl PerformancePopup {
         custom: CustomPerfOptions,
         eco_media: bool,
         lite_mode: LiteMode,
+        gpu_enabled: bool,
         theme: ThemeMode,
     ) {
         let (hwnd, edit_hwnd, extra_text) = {
@@ -192,6 +196,7 @@ impl PerformancePopup {
             st.custom = custom;
             st.eco_media = eco_media;
             st.lite_mode = lite_mode;
+            st.gpu_enabled = gpu_enabled;
             st.theme = theme;
             if theme_changed {
                 if let Some(old) = st.edit_bg_brush.take() {
@@ -219,9 +224,10 @@ impl PerformancePopup {
         custom: CustomPerfOptions,
         eco_media: bool,
         lite_mode: LiteMode,
+        gpu_enabled: bool,
         theme: ThemeMode,
     ) {
-        self.update(profile, custom, eco_media, lite_mode, theme);
+        self.update(profile, custom, eco_media, lite_mode, gpu_enabled, theme);
         let (hwnd, owner, edit_hwnd) = {
             let mut st = self.state.borrow_mut();
             st.visible = true;
@@ -304,7 +310,7 @@ fn hit_test_perf(x: i32, y: i32, dropdown_open: bool) -> PerfHover {
             }
         }
     }
-    for i in 0..2 {
+    for i in 0..3 {
         if eco_toggle_rect(i).contains(x, y) {
             return PerfHover::EcoToggle(i);
         }
@@ -458,6 +464,7 @@ pub(super) unsafe extern "system" fn perf_window_proc(
                     PerfHover::LiteDropdownOpt(1) => Some(PerformancePopupAction::SetLiteMode(LiteMode::EcoSave)),
                     PerfHover::LiteDropdownOpt(2) => Some(PerformancePopupAction::SetLiteMode(LiteMode::UltraNoJs)),
                     PerfHover::EcoToggle(0) => Some(PerformancePopupAction::ToggleEcoMedia),
+                    PerfHover::EcoToggle(2) => Some(PerformancePopupAction::ToggleGpuEnabled),
                     PerfHover::Profile(0) => Some(PerformancePopupAction::SelectProfile(PerformanceProfile::Balanced)),
                     PerfHover::Profile(1) => Some(PerformancePopupAction::SelectProfile(PerformanceProfile::UltraLight)),
                     PerfHover::Profile(2) => Some(PerformancePopupAction::SelectProfile(PerformanceProfile::Speed)),
@@ -621,11 +628,45 @@ fn paint_perf(st: &PerfState) {
             );
         }
 
+        // Row 2: GPU Acceleration toggle (takes effect after restart)
+        {
+            let r = eco_toggle_rect(2);
+            let active = st.gpu_enabled;
+            let hovered = st.hover == PerfHover::EcoToggle(2);
+            let bg = if active {
+                pal.tab_active
+            } else if hovered {
+                pal.tab_hover
+            } else {
+                pal.surface
+            };
+            fill_rect(hdc, r, bg);
+            draw_rect_border(hdc, r, if active { pal.accent } else { pal.border });
+            SelectObject(hdc, st.font_small.into());
+            draw_text(
+                hdc,
+                "🎮 GPU 使用 (OFFで省メモリ・要再起動)",
+                Rect::new(r.left + 8, r.top, r.right - 64, r.bottom),
+                if active { pal.accent } else { pal.text },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            let badge = Rect::new(r.right - 56, r.top + 3, r.right - 6, r.bottom - 3);
+            fill_rect(hdc, badge, if active { pal.tab_active } else { pal.bg });
+            draw_rect_border(hdc, badge, if active { pal.accent } else { pal.border });
+            draw_text(
+                hdc,
+                on_off(active),
+                badge,
+                if active { pal.accent } else { pal.text_muted },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
         SelectObject(hdc, st.font_small.into());
         draw_text(
             hdc,
             "WebView2 起動プロファイル（再起動後に反映）",
-            Rect::new(14, 98, w - 14, 116),
+            Rect::new(14, 20 + ECO_Y_OFF, w - 14, 38 + ECO_Y_OFF),
             pal.text_muted,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );

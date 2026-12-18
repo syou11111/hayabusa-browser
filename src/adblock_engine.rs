@@ -128,8 +128,8 @@ impl AdblockService {
     }
 }
 
-/// Returns a scriptlet for `LiteMode::EcoSave` that disables CSS animations, WebGL,
-/// and throttles `requestAnimationFrame` while keeping core site JavaScript working.
+/// Returns a scriptlet for `LiteMode::EcoSave` that disables CSS animations
+/// and throttles `requestAnimationFrame` while keeping core site JavaScript & WebGL working.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn lite_save_script() -> &'static str {
     r#"(function() {
@@ -138,25 +138,19 @@ pub fn lite_save_script() -> &'static str {
 
   const isLite = () => window.__hbLiteSave === true;
 
-  // Disable WebGL contexts to save GPU & memory
-  try {
-    const origGetCtx = HTMLCanvasElement.prototype.getContext;
-    HTMLCanvasElement.prototype.getContext = function(type, attrs) {
-      if (isLite() && typeof type === "string" && /webgl/i.test(type)) {
-        return null;
-      }
-      return origGetCtx.call(this, type, attrs);
-    };
-  } catch {}
-
   // Throttle requestAnimationFrame to ~10fps when EcoSave is active
   try {
     const origRaf = window.requestAnimationFrame.bind(window);
+    const origCancel = window.cancelAnimationFrame.bind(window);
     window.requestAnimationFrame = function(cb) {
       if (isLite()) {
         return window.setTimeout(() => cb(performance.now()), 100);
       }
       return origRaf(cb);
+    };
+    window.cancelAnimationFrame = function(id) {
+      window.clearTimeout(id);
+      return origCancel(id);
     };
   } catch {}
 
@@ -198,6 +192,70 @@ pub fn eco_media_script() -> &'static str {
   window.__hbEcoMediaInstalled = true;
 
   const isEco = () => window.__hbEcoMedia === true;
+
+  // 0a. Cap devicePixelRatio to 0.6 and hardwareConcurrency to 2 in eco mode
+  //     to shrink WebGL/canvas buffers, tile LOD, and WASM Worker pool memory
+  try {
+    const nativeDpr = window.devicePixelRatio || 1;
+    Object.defineProperty(window, "devicePixelRatio", {
+      configurable: true,
+      get() { return isEco() ? Math.min(nativeDpr, 0.6) : nativeDpr; }
+    });
+    const nativeCores = navigator.hardwareConcurrency || 4;
+    Object.defineProperty(navigator, "hardwareConcurrency", {
+      configurable: true,
+      get() { return isEco() ? Math.min(nativeCores, 2) : nativeCores; }
+    });
+  } catch {}
+
+  // 0b. Throttle requestAnimationFrame when idle (>3s without user input) or hidden
+  try {
+    let lastActive = Date.now();
+    const markActive = () => { lastActive = Date.now(); };
+    for (const ev of ["pointerdown", "pointermove", "wheel", "keydown", "touchstart"]) {
+      window.addEventListener(ev, markActive, { passive: true, capture: true });
+    }
+    const origRaf = window.requestAnimationFrame.bind(window);
+    const origCancel = window.cancelAnimationFrame.bind(window);
+    window.requestAnimationFrame = function(cb) {
+      if (isEco() && (document.hidden || Date.now() - lastActive > 3000)) {
+        return window.setTimeout(() => cb(performance.now()), 250);
+      }
+      return origRaf(cb);
+    };
+    window.cancelAnimationFrame = function(id) {
+      window.clearTimeout(id);
+      return origCancel(id);
+    };
+  } catch {}
+
+  // 0c. Disable MSAA, prefer low-power GPU, and cap WebGL max texture/renderbuffer size
+  try {
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, attrs) {
+      if (isEco() && typeof type === "string" && /webgl/i.test(type)) {
+        const next = Object.assign({}, attrs || {}, {
+          antialias: false,
+          powerPreference: "low-power"
+        });
+        return origGetContext.call(this, type, next);
+      }
+      return origGetContext.call(this, type, attrs);
+    };
+    const patchGetParam = (Ctor) => {
+      if (!Ctor || !Ctor.prototype || !Ctor.prototype.getParameter) return;
+      const orig = Ctor.prototype.getParameter;
+      Ctor.prototype.getParameter = function(pname) {
+        const val = orig.call(this, pname);
+        if (isEco() && (pname === 0x0D33 || pname === 0x851C || pname === 0x84E8) && typeof val === "number") {
+          return Math.min(val, 2048);
+        }
+        return val;
+      };
+    };
+    patchGetParam(window.WebGLRenderingContext);
+    patchGetParam(window.WebGL2RenderingContext);
+  } catch {}
 
   // 1. Reject heavy AV1 codec when eco media mode is active so lighter H.264 is chosen
   try {
@@ -370,6 +428,8 @@ mod tests {
         assert!(!svc.is_eco_media_mode());
 
         let js = eco_media_script();
+        assert!(js.contains("devicePixelRatio"));
+        assert!(js.contains("requestAnimationFrame"));
         assert!(js.contains("av01"));
         assert!(js.contains("setPlaybackQualityRange"));
         assert!(js.contains("loading"));
@@ -388,7 +448,6 @@ mod tests {
         assert_eq!(svc.lite_mode(), LiteMode::Off);
 
         let js = lite_save_script();
-        assert!(js.contains("webgl"));
         assert!(js.contains("animation-duration"));
         assert!(js.contains("requestAnimationFrame"));
     }
