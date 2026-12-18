@@ -9,6 +9,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub const UBLOCK_ORIGIN_LITE_CWS_ID: &str = "ddkjiahejlhfcafbddmgiahcphecmpfh";
+
 #[derive(Debug, Clone)]
 pub struct ExtensionEntry {
     pub id: String,
@@ -657,6 +660,10 @@ mod tests {
                 "https://chromewebstore.google.com/detail/ublock-origin/cjpalhdlnbpafiamejdnhcphjbkeiagm?hl=ja"
             ),
             Some(id.to_string())
+        );
+        assert_eq!(
+            extract_cws_id(UBLOCK_ORIGIN_LITE_CWS_ID),
+            Some(UBLOCK_ORIGIN_LITE_CWS_ID.to_string())
         );
         assert_eq!(extract_cws_id("https://example.com/not-an-id"), None);
     }

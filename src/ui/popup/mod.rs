@@ -1,9 +1,11 @@
 mod bookmarks;
 mod extensions;
+mod performance;
 mod userscripts;
 
 pub use bookmarks::{BookmarkPopupAction, BookmarksPopup};
 pub use extensions::{ExtensionHostPopup, ExtensionPopupAction, ExtensionsPopup};
+pub use performance::{PerformancePopup, PerformancePopupAction};
 pub use userscripts::{UserscriptPopupAction, UserscriptsPopup};
 use crate::config::ThemeMode;
 use crate::palette::{PaletteItem, PaletteItemKind};
@@ -48,6 +50,7 @@ pub const WM_HAYABUSA_BOOKMARK_ACTION: u32 = WM_APP + 109;
 pub const WM_HAYABUSA_USERSCRIPT_ACTION: u32 = WM_APP + 111;
 pub const WM_HAYABUSA_EXTENSION_ACTION: u32 = WM_APP + 113;
 pub const WM_HAYABUSA_EXT_HOST_CLOSE: u32 = WM_APP + 115;
+pub const WM_HAYABUSA_PERFORMANCE_ACTION: u32 = WM_APP + 120;
 
 const AUTOCOMPLETE_CLASS: PCWSTR = w!("HayabusaAutocompleteClass");
 const PALETTE_CLASS: PCWSTR = w!("HayabusaPaletteClass");
@@ -57,6 +60,7 @@ pub(super) const BOOKMARKS_CLASS: PCWSTR = w!("HayabusaBookmarksClass");
 pub(super) const USERSCRIPTS_CLASS: PCWSTR = w!("HayabusaUserscriptsClass");
 pub(super) const EXTENSIONS_CLASS: PCWSTR = w!("HayabusaExtensionsClass");
 pub(super) const EXT_HOST_CLASS: PCWSTR = w!("HayabusaExtHostClass");
+pub(super) const PERF_CLASS: PCWSTR = w!("HayabusaPerfClass");
 const EN_CHANGE_CODE: u32 = 0x0300;
 
 const AC_ROW_H: i32 = 30;
@@ -122,6 +126,15 @@ pub(super) fn ensure_popup_classes(hinstance: HINSTANCE) {
             lpszClassName: QR_CLASS,
             ..Default::default()
         };
+        let wc_perf = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(performance::perf_window_proc),
+            hInstance: hinstance,
+            hCursor: cursor,
+            lpszClassName: PERF_CLASS,
+            ..Default::default()
+        };
         let wc_bm = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -163,6 +176,7 @@ pub(super) fn ensure_popup_classes(hinstance: HINSTANCE) {
             RegisterClassExW(&wc_pal);
             RegisterClassExW(&wc_menu);
             RegisterClassExW(&wc_qr);
+            RegisterClassExW(&wc_perf);
             RegisterClassExW(&wc_bm);
             RegisterClassExW(&wc_us);
             RegisterClassExW(&wc_ext);
@@ -1197,7 +1211,6 @@ pub enum KebabAction {
     NewPrivateWindow,
     ReopenClosedTab,
     ToggleLayout,
-    ToggleLiteMode,
     ToggleTheme,
     FindInPage,
     CommandPalette,
@@ -1208,6 +1221,7 @@ pub enum KebabAction {
     Companion,
     Userscripts,
     Extensions,
+    Performance,
 }
 
 #[derive(Debug, Clone)]

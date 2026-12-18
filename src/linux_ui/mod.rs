@@ -2,7 +2,9 @@ mod dialogs;
 
 use crate::adblock_engine::AdblockService;
 use crate::companion::{CompanionCommand, CompanionServer, CompanionSnapshot, CompanionTab};
-use crate::config::{AppConfig, TabLayout, ThemeMode, db_path, userscripts_dir, webkit_data_dir};
+use crate::config::{
+    AppConfig, PerformanceProfile, TabLayout, ThemeMode, db_path, userscripts_dir, webkit_data_dir,
+};
 use crate::downloader::{DownloadManager, DownloadStatus, format_bytes};
 use crate::navigation::{extract_domain, resolve_input, resolve_startup_arg};
 use crate::palette::{PaletteCommand, PaletteItemKind};
@@ -794,6 +796,7 @@ fn setup_kebab_menu(win_rc: &Rc<RefCell<BrowserWindow>>, kebab_btn: &gtk::MenuBu
         ("ユーザースクリプト (.user.js) (Ctrl+Shift+U)", open_userscripts_manager),
         ("ページ / 選択テキストを翻訳 (Ctrl+Shift+Y)", translate_active_tab),
         ("スマホ左手デバイス連携 (QR)", open_companion_dialog),
+        ("⚙ パフォーマンス設定", open_performance_dialog),
         ("ダーク / ライトテーマ切替", toggle_theme),
     ];
 
@@ -1824,6 +1827,7 @@ fn open_command_palette(win_rc: &Rc<RefCell<BrowserWindow>>) {
             }
             PaletteCommand::ToggleWindowFreeze => toggle_window_freeze(&wrc),
             PaletteCommand::FreezeOtherTabs => freeze_other_tabs(&wrc),
+            PaletteCommand::OpenPerformance => open_performance_dialog(&wrc),
         },
     });
 }
@@ -1860,6 +1864,64 @@ fn open_history_manager(win_rc: &Rc<RefCell<BrowserWindow>>) {
     };
     let wrc = win_rc.clone();
     dialogs::show_history_dialog(&parent, &storage, move |u| navigate_active_tab(&wrc, &u));
+}
+
+fn open_performance_dialog(win_rc: &Rc<RefCell<BrowserWindow>>) {
+    let (parent, cfg_ref) = {
+        let br = win_rc.borrow();
+        (br.window.clone(), br.app.config.clone())
+    };
+    let dialog = gtk::Dialog::with_buttons(
+        Some("⚙ パフォーマンス設定"),
+        Some(&parent),
+        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+        &[("閉じる", gtk::ResponseType::Close)],
+    );
+    dialog.set_default_size(400, 260);
+    let area = dialog.content_area();
+    area.set_spacing(6);
+    area.set_margin_top(10);
+    area.set_margin_bottom(10);
+    area.set_margin_start(12);
+    area.set_margin_end(12);
+
+    let note = gtk::Label::new(Some("起動プロファイル選択（WebView2起動引数はWindows版で適用、config.tomlに保存）:"));
+    note.set_line_wrap(true);
+    note.set_xalign(0.0);
+    area.pack_start(&note, false, false, 0);
+
+    let current = cfg_ref.borrow().performance_profile;
+    let profiles = [
+        (PerformanceProfile::Balanced, "1. バランス (標準)"),
+        (PerformanceProfile::UltraLight, "2. 超省メモリ"),
+        (PerformanceProfile::Speed, "3. 速度優先"),
+        (PerformanceProfile::Custom, "4. カスタム (config.toml / 詳細設定)"),
+    ];
+    let mut first_radio: Option<gtk::RadioButton> = None;
+    for (prof, label) in profiles {
+        let rb = match &first_radio {
+            None => gtk::RadioButton::with_label(label),
+            Some(group) => gtk::RadioButton::with_label_from_widget(group, label),
+        };
+        if prof == current {
+            rb.set_active(true);
+        }
+        let cfg_c = cfg_ref.clone();
+        rb.connect_toggled(move |b| {
+            if b.is_active() {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.performance_profile = prof;
+                cfg.save();
+            }
+        });
+        area.pack_start(&rb, false, false, 0);
+        if first_radio.is_none() {
+            first_radio = Some(rb);
+        }
+    }
+
+    dialog.connect_response(|d, _| d.close());
+    dialog.show_all();
 }
 
 fn open_userscripts_manager(win_rc: &Rc<RefCell<BrowserWindow>>) {

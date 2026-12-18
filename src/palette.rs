@@ -21,6 +21,7 @@ pub enum PaletteCommand {
     OpenExtensions,
     ToggleWindowFreeze,
     FreezeOtherTabs,
+    OpenPerformance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +149,12 @@ const COMMANDS: &[CommandDef] = &[
         title: "他のタブをすべて凍結 (Freeze Other Tabs)",
         subtitle: "❄",
         keywords: "freeze suspend tabs other memory 凍結 タブ 一括 メモリ",
+    },
+    CommandDef {
+        cmd: PaletteCommand::OpenPerformance,
+        title: "パフォーマンス設定 / 起動引数 (Performance Profile)",
+        subtitle: "Profile",
+        keywords: "performance memory speed custom args profile パフォーマンス 省メモリ カスタム 引数",
     },
 ];
 

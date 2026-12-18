@@ -1,12 +1,13 @@
 use crate::adblock_engine::AdblockService;
 use crate::tab_manager::TabId;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
@@ -14,9 +15,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_2, ICoreWebView2_3,
-    ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2Controller,
+    ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2Controller,
     ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2Profile6, ICoreWebView2Profile7,
+    ICoreWebView2Profile5, ICoreWebView2Profile6, ICoreWebView2Profile7,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CoreWebView2EnvironmentOptions,
@@ -103,6 +104,7 @@ impl ShortcutAction {
 pub fn create_shared_environment(
     user_data_dir: &Path,
     enable_extensions: bool,
+    browser_args: &str,
     on_ready: impl FnOnce(windows_core::Result<ICoreWebView2Environment>) + 'static,
 ) -> windows_core::Result<()> {
     let _ = std::fs::create_dir_all(user_data_dir);
@@ -113,22 +115,7 @@ pub fn create_shared_environment(
         if enable_extensions {
             options_impl.set_are_browser_extensions_enabled(true);
         }
-        options_impl.set_additional_browser_arguments(
-            "--disable-background-networking \
-             --disable-client-side-phishing-detection \
-             --disable-component-update \
-             --disable-default-apps \
-             --disable-domain-reliability \
-             --disable-breakpad \
-             --disable-hang-monitor \
-             --disable-sync \
-             --metrics-recording-only \
-             --no-default-browser-check \
-             --no-first-run \
-             --renderer-process-limit=4 \
-             --disable-features=msEdgeSmartScreen,Translate,AutofillServerCommunication,OptimizationHints,MediaRouter"
-                .to_string(),
-        );
+        options_impl.set_additional_browser_arguments(browser_args.to_string());
     }
     let options: ICoreWebView2EnvironmentOptions = options_impl.into();
 
@@ -170,14 +157,27 @@ pub struct TabWebViewCallbacks {
     pub on_blocked_request: Box<dyn Fn(TabId)>,
     pub on_audio_changed: Box<dyn Fn(TabId, bool)>,
     pub on_download_starting: Box<dyn Fn(String, String, String, String)>,
-    pub on_web_message: Box<dyn Fn(TabId, String)>,
+    pub on_web_message: Box<dyn Fn(TabId, String, String)>,
 }
 
 pub struct TabWebView {
     pub controller: ICoreWebView2Controller,
     pub core: ICoreWebView2,
     pub core3: Option<ICoreWebView2_3>,
+    resource_filter_active: Cell<bool>,
+    eco_script_registered: Cell<bool>,
 }
+
+const RESOURCE_FILTER_CONTEXTS: &[COREWEBVIEW2_WEB_RESOURCE_CONTEXT] = &[
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
+];
 
 impl TabWebView {
     #[allow(clippy::too_many_arguments)]
@@ -274,6 +274,11 @@ impl TabWebView {
             }
             if let Ok(core13) = core.cast::<ICoreWebView2_13>() {
                 if let Ok(profile) = core13.Profile() {
+                    if let Ok(profile5) = profile.cast::<ICoreWebView2Profile5>() {
+                        let _ = profile5.SetPreferredTrackingPreventionLevel(
+                            COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED,
+                        );
+                    }
                     if let Ok(profile6) = profile.cast::<ICoreWebView2Profile6>() {
                         let _ = profile6.SetIsGeneralAutofillEnabled(false);
                         let _ = profile6.SetIsPasswordAutosaveEnabled(false);
@@ -281,20 +286,21 @@ impl TabWebView {
                 }
             }
 
+            let eco_at_boot = adblock.is_eco_media_mode();
+            if eco_at_boot {
+                let _ = core.AddScriptToExecuteOnDocumentCreated(w!("window.__hbEcoMedia = true;"), None);
+                let eco_script = HSTRING::from(crate::adblock_engine::eco_media_script());
+                let _ = core.AddScriptToExecuteOnDocumentCreated(&eco_script, None);
+            }
+
             let cached_source_url = Rc::new(RefCell::new(initial_url.to_string()));
 
-            // Targeted WebResourceRequested filters: never stall DOCUMENT HTML or STYLESHEET CSS with IPC
-            for filter_ctx in [
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
-            ] {
-                let _ = core.AddWebResourceRequestedFilter(w!("*"), filter_ctx);
+            // Targeted WebResourceRequested filters: only attach IPC hook when lite or eco media mode is active
+            let filter_needed = adblock.is_lite_mode() || adblock.is_eco_media_mode();
+            if filter_needed {
+                for &filter_ctx in RESOURCE_FILTER_CONTEXTS {
+                    let _ = core.AddWebResourceRequestedFilter(w!("*"), filter_ctx);
+                }
             }
             {
                 let env_for_block = env.clone();
@@ -308,9 +314,9 @@ impl TabWebView {
                     };
                     let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                     let _ = args.ResourceContext(&mut ctx);
-                    // Fast path: never intercept top-level documents or when all blocking is off
+                    // Fast path: never intercept top-level documents or when lite/eco features are off
                     if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
-                        || (!adblock_for_req.is_enabled() && !adblock_for_req.is_lite_mode())
+                        || (!adblock_for_req.is_lite_mode() && !adblock_for_req.is_eco_media_mode())
                     {
                         return Ok(());
                     }
@@ -325,9 +331,7 @@ impl TabWebView {
                     let source_url = src_cache.borrow().clone();
                     let rtype = resource_context_to_str(ctx);
 
-                    if adblock_for_req.should_block(&req_url, &source_url, rtype)
-                        || adblock_for_req.should_block_for_lite_mode(&req_url, &source_url, rtype)
-                    {
+                    if adblock_for_req.should_block_for_lite_mode(&req_url, &source_url, rtype) {
                         if let Ok(resp) = env_for_block.CreateWebResourceResponse(
                             None,
                             403,
@@ -336,6 +340,11 @@ impl TabWebView {
                         ) {
                             let _ = args.SetResponse(&resp);
                             (cb_for_req.on_blocked_request)(tab_id);
+                        }
+                    } else if adblock_for_req.is_eco_media_mode() {
+                        if let Ok(headers) = req.Headers() {
+                            let _ = headers.SetHeader(w!("Save-Data"), w!("on"));
+                            let _ = headers.SetHeader(w!("DPR"), w!("1"));
                         }
                     }
                     Ok(())
@@ -392,11 +401,17 @@ impl TabWebView {
                 let handler =
                     WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                         if let Some(args) = args {
+                            let mut src_raw = PWSTR::null();
+                            let source_url = if args.Source(&mut src_raw).is_ok() {
+                                take_pwstr(src_raw)
+                            } else {
+                                String::new()
+                            };
                             let mut msg_raw = PWSTR::null();
                             if args.TryGetWebMessageAsString(&mut msg_raw).is_ok() {
                                 let msg = take_pwstr(msg_raw);
                                 if !msg.is_empty() {
-                                    (cb.on_web_message)(tab_id, msg);
+                                    (cb.on_web_message)(tab_id, source_url, msg);
                                 }
                             }
                         }
@@ -620,11 +635,17 @@ impl TabWebView {
                 let _ = core.Navigate(&url_h);
             }
 
-            Ok(Self {
+            let view = Self {
                 controller,
                 core,
                 core3,
-            })
+                resource_filter_active: Cell::new(filter_needed),
+                eco_script_registered: Cell::new(eco_at_boot),
+            };
+            if !visible {
+                view.set_memory_usage_low(true);
+            }
+            Ok(view)
         }
     }
 
@@ -638,6 +659,55 @@ impl TabWebView {
         unsafe {
             let _ = self.controller.SetIsVisible(visible);
         }
+        self.set_memory_usage_low(!visible);
+    }
+
+    pub fn set_memory_usage_low(&self, low: bool) {
+        unsafe {
+            if let Ok(core19) = self.core.cast::<ICoreWebView2_19>() {
+                let level = if low {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = core19.SetMemoryUsageTargetLevel(level);
+            }
+        }
+    }
+
+    pub fn set_resource_filter_enabled(&self, enabled: bool) {
+        if self.resource_filter_active.get() == enabled {
+            return;
+        }
+        unsafe {
+            for &filter_ctx in RESOURCE_FILTER_CONTEXTS {
+                if enabled {
+                    let _ = self.core.AddWebResourceRequestedFilter(w!("*"), filter_ctx);
+                } else {
+                    let _ = self
+                        .core
+                        .RemoveWebResourceRequestedFilter(w!("*"), filter_ctx);
+                }
+            }
+        }
+        self.resource_filter_active.set(enabled);
+    }
+
+    pub fn set_eco_media_enabled(&self, enabled: bool) {
+        if enabled && !self.eco_script_registered.get() {
+            unsafe {
+                let eco_script = HSTRING::from(crate::adblock_engine::eco_media_script());
+                let _ = self
+                    .core
+                    .AddScriptToExecuteOnDocumentCreated(&eco_script, None);
+            }
+            self.eco_script_registered.set(true);
+        }
+        self.execute_script_fire_and_forget(if enabled {
+            "window.__hbEcoMedia = true;"
+        } else {
+            "window.__hbEcoMedia = false;"
+        });
     }
 
     pub fn focus(&self) {
@@ -1035,9 +1105,19 @@ impl ExtensionPopupWebView {
                     let bridge_h = HSTRING::from(bridge.as_str());
                     let _ = core.AddScriptToExecuteOnDocumentCreated(&bridge_h, None);
 
+                    let expected_origin = format!("https://{host}/");
                     let mut token = 0i64;
                     let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                         if let Some(args) = args {
+                            let mut src_raw = PWSTR::null();
+                            let source_url = if args.Source(&mut src_raw).is_ok() {
+                                take_pwstr(src_raw)
+                            } else {
+                                String::new()
+                            };
+                            if !crate::userscript::same_http_origin(&source_url, &expected_origin) {
+                                return Ok(());
+                            }
                             let mut msg_raw = PWSTR::null();
                             if args.TryGetWebMessageAsString(&mut msg_raw).is_ok() {
                                 let msg = take_pwstr(msg_raw);

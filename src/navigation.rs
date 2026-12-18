@@ -80,12 +80,10 @@ pub fn extract_domain(url_str: &str) -> Option<String> {
 
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn base_site(host: &str) -> String {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() >= 2 {
-        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
-    } else {
-        host.to_string()
+    if host.parse::<std::net::IpAddr>().is_ok() || !host.contains('.') {
+        return host.to_string();
     }
+    psl::domain_str(host).unwrap_or(host).to_string()
 }
 
 /// Returns true if `request_url` belongs to a different site than `source_url`.
@@ -184,6 +182,22 @@ mod tests {
             "https://www.example.com/index.html"
         ));
         assert!(!is_third_party("not-a-url", "https://example.com"));
+    }
+
+    #[test]
+    fn detects_third_party_with_public_suffix_list() {
+        assert!(is_third_party(
+            "https://a.co.jp/script.js",
+            "https://b.co.jp/index.html"
+        ));
+        assert!(!is_third_party(
+            "https://sub.example.co.jp/script.js",
+            "https://www.example.co.jp/index.html"
+        ));
+        assert!(is_third_party(
+            "https://foo.github.io/app.js",
+            "https://bar.github.io/index.html"
+        ));
     }
 
     #[test]

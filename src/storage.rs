@@ -46,7 +46,9 @@ pub struct Storage {
 impl Storage {
     pub fn open(path: &Path) -> Result<Self, rusqlite::Error> {
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            if let Err(err) = fs::create_dir_all(parent) {
+                eprintln!("[Hayabusa storage] Failed to create {}: {err}", parent.display());
+            }
         }
         let conn = Connection::open(path)?;
         let storage = Self {
@@ -129,15 +131,19 @@ impl Storage {
             )
             .is_ok();
         if exists {
-            let _ = guard.execute("DELETE FROM bookmarks WHERE url = ?1", params![url]);
+            if let Err(err) = guard.execute("DELETE FROM bookmarks WHERE url = ?1", params![url]) {
+                eprintln!("[Hayabusa storage] Failed to delete bookmark: {err}");
+            }
             false
         } else {
             let clean_title = if title.trim().is_empty() { url } else { title.trim() };
             let now = unix_now();
-            let _ = guard.execute(
+            if let Err(err) = guard.execute(
                 "INSERT OR REPLACE INTO bookmarks (url, title, folder, created_at) VALUES (?1, ?2, '', ?3)",
                 params![url, clean_title, now],
-            );
+            ) {
+                eprintln!("[Hayabusa storage] Failed to save bookmark: {err}");
+            }
             true
         }
     }

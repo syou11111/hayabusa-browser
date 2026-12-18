@@ -9,7 +9,6 @@ pub const TAB_ITEM_HEIGHT: i32 = 32;
 pub const TAB_MIN_WIDTH: i32 = 90;
 pub const TAB_MAX_WIDTH: i32 = 210;
 pub const BTN_SIZE: i32 = 30;
-pub const SHIELD_BTN_WIDTH: i32 = 66;
 pub const ZOOM_BTN_WIDTH: i32 = 44;
 pub const FIND_BAR_HEIGHT: i32 = 34;
 pub const BOOKMARKS_BAR_HEIGHT: i32 = 28;
@@ -34,6 +33,7 @@ pub struct Palette {
     pub text_muted: COLORREF,
     pub accent: COLORREF,
     pub shield_on: COLORREF,
+    #[allow(dead_code)]
     pub shield_off: COLORREF,
     pub lite_on: COLORREF,
     pub find_nomatch: COLORREF,

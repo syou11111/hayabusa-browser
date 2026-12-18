@@ -26,6 +26,7 @@ use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const PAYLOAD_DEFLATE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hayabusa-browser.exe.deflate"));
 const PAYLOAD_ICO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hayabusa.ico"));
 
@@ -217,7 +218,7 @@ fn register_windows_browser(
         .map_err(|e| e.to_string())?;
     uninst.set_value("DisplayName", &"Hayabusa Browser").map_err(|e| e.to_string())?;
     uninst.set_value("DisplayIcon", &icon_val).map_err(|e| e.to_string())?;
-    uninst.set_value("DisplayVersion", &"0.1.0").map_err(|e| e.to_string())?;
+    uninst.set_value("DisplayVersion", &APP_VERSION).map_err(|e| e.to_string())?;
     uninst.set_value("Publisher", &"Hayabusa Browser").map_err(|e| e.to_string())?;
     uninst.set_value("InstallLocation", &dir_str.as_ref()).map_err(|e| e.to_string())?;
     uninst.set_value("NoModify", &1u32).map_err(|e| e.to_string())?;
@@ -244,7 +245,7 @@ fn unregister_windows_browser() {
     );
 }
 
-fn do_install(silent: bool) -> Result<PathBuf, String> {
+fn do_install(silent: bool, is_update: bool) -> Result<PathBuf, String> {
     if is_browser_running() {
         return Err("Hayabusa Browser が起動中です。閉じてから再度実行してください。".to_string());
     }
@@ -253,6 +254,7 @@ fn do_install(silent: bool) -> Result<PathBuf, String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
     let exe_path = dir.join("hayabusa-browser.exe");
+    let tmp_exe_path = dir.join("hayabusa-browser.exe.new");
     let ico_path = dir.join("hayabusa.ico");
     let setup_copy = dir.join("hayabusa-setup.exe");
 
@@ -261,7 +263,13 @@ fn do_install(silent: bool) -> Result<PathBuf, String> {
     decoder
         .read_to_end(&mut exe_bytes)
         .map_err(|e| format!("展開エラー: {e}"))?;
-    fs::write(&exe_path, exe_bytes).map_err(|e| e.to_string())?;
+    fs::write(&tmp_exe_path, exe_bytes).map_err(|e| e.to_string())?;
+    if exe_path.exists() {
+        fs::remove_file(&exe_path)
+            .map_err(|e| format!("旧バージョンの置換に失敗しました: {e}"))?;
+    }
+    fs::rename(&tmp_exe_path, &exe_path)
+        .map_err(|e| format!("実行ファイルの配置に失敗しました: {e}"))?;
 
     if !PAYLOAD_ICO.is_empty() {
         fs::write(&ico_path, PAYLOAD_ICO).map_err(|e| e.to_string())?;
@@ -280,11 +288,22 @@ fn do_install(silent: bool) -> Result<PathBuf, String> {
     register_windows_browser(&exe_path, &dir, &setup_copy)?;
 
     if !silent {
-        let launch = msg_box(
-            "Hayabusa Browser セットアップ完了",
-            "インストールが完了しました！\n\n今すぐ Hayabusa Browser を起動しますか？",
-            MB_YESNO | MB_ICONINFORMATION,
-        );
+        let (done_title, done_body) = if is_update {
+            (
+                "Hayabusa Browser アップデート完了",
+                format!(
+                    "v{APP_VERSION} へのアップデートが完了しました！\n設定・ブックマーク・履歴・拡張機能・ログイン状態はすべて引き継がれています。\n\n今すぐ Hayabusa Browser を起動しますか？"
+                ),
+            )
+        } else {
+            (
+                "Hayabusa Browser セットアップ完了",
+                format!(
+                    "v{APP_VERSION} のインストールが完了しました！\n\n今すぐ Hayabusa Browser を起動しますか？"
+                ),
+            )
+        };
+        let launch = msg_box(done_title, &done_body, MB_YESNO | MB_ICONINFORMATION);
         if launch == IDYES.0 {
             let _ = Command::new(&exe_path).spawn();
         }
@@ -391,12 +410,25 @@ fn main() {
         return;
     }
 
+    let is_update = install_dir().join("hayabusa-browser.exe").exists();
+
     if !silent {
-        let ans = msg_box(
-            "Hayabusa Browser セットアップ",
-            "Hayabusa Browser をインストールしますか？\n\n・インストール先: %LOCALAPPDATA%\\Programs\\HayabusaBrowser\n・スタートメニュー＆デスクトップにショートカット作成\n・Windows 既定のブラウザ候補に登録（管理者権限不要）",
-            MB_YESNO | MB_ICONQUESTION,
-        );
+        let (title, body) = if is_update {
+            (
+                "Hayabusa Browser アップデート",
+                format!(
+                    "Hayabusa Browser (v{APP_VERSION}) へアップデートしますか？\n\n・アプリ本体のみを安全に上書き更新します\n・ブックマーク／履歴／設定／拡張機能／WebView2 データ (%LOCALAPPDATA%\\HayabusaBrowser) はすべて引き継がれます"
+                ),
+            )
+        } else {
+            (
+                "Hayabusa Browser セットアップ",
+                format!(
+                    "Hayabusa Browser (v{APP_VERSION}) をインストールしますか？\n\n・インストール先: %LOCALAPPDATA%\\Programs\\HayabusaBrowser\n・スタートメニュー＆デスクトップにショートカット作成\n・Windows 既定のブラウザ候補に登録（管理者権限不要）"
+                ),
+            )
+        };
+        let ans = msg_box(title, &body, MB_YESNO | MB_ICONQUESTION);
         if ans != IDYES.0 {
             unsafe {
                 CoUninitialize();
@@ -405,7 +437,7 @@ fn main() {
         }
     }
 
-    if let Err(e) = do_install(silent) {
+    if let Err(e) = do_install(silent, is_update) {
         if !silent {
             msg_box("インストールエラー", &e, MB_OK | MB_ICONERROR);
         }

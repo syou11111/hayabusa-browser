@@ -372,15 +372,39 @@ fn run_parallel_chunks(
                         return;
                     }
                 };
-                if !resp.status().is_success() {
+                if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
                     let mut g = err_ref.lock().unwrap();
                     if g.is_none() {
-                        *g = Some(format!("HTTP {}", resp.status()));
+                        *g = Some(format!(
+                            "Expected 206 Partial Content for range {start}-{end}, got {}",
+                            resp.status()
+                        ));
                     }
                     cancel_ref.store(true, Ordering::Relaxed);
                     return;
                 }
 
+                let valid_range = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range)
+                    .is_some_and(|(cs, ce, ct)| {
+                        cs == start && ce == end && ct.is_none_or(|t| t == total)
+                    });
+                if !valid_range {
+                    let mut g = err_ref.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(format!(
+                            "Invalid or mismatched Content-Range for {start}-{end}/{total}"
+                        ));
+                    }
+                    cancel_ref.store(true, Ordering::Relaxed);
+                    return;
+                }
+
+                let expected_len = end - start + 1;
+                let mut chunk_written: u64 = 0;
                 let mut offset = start;
                 let mut buf = vec![0u8; IO_BUF_SIZE];
                 loop {
@@ -388,8 +412,29 @@ fn run_parallel_chunks(
                         return;
                     }
                     match resp.read(&mut buf) {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            if chunk_written != expected_len {
+                                let mut g = err_ref.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(format!(
+                                        "Truncated range chunk: expected {expected_len}, got {chunk_written}"
+                                    ));
+                                }
+                                cancel_ref.store(true, Ordering::Relaxed);
+                            }
+                            break;
+                        }
                         Ok(n) => {
+                            if chunk_written + (n as u64) > expected_len {
+                                let mut g = err_ref.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(format!(
+                                        "Range chunk exceeded expected length {expected_len}"
+                                    ));
+                                }
+                                cancel_ref.store(true, Ordering::Relaxed);
+                                return;
+                            }
                             let mut written = 0;
                             while written < n {
                                 match write_at_offset(file_ref, &buf[written..n], offset + written as u64) {
@@ -412,6 +457,7 @@ fn run_parallel_chunks(
                                     }
                                 }
                             }
+                            chunk_written += n as u64;
                             offset += n as u64;
                             let total_rec =
                                 received_ref.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
@@ -651,4 +697,35 @@ mod tests {
         let _ = fs::remove_file(&p);
         let _ = fs::remove_dir(&dir);
     }
+
+    #[test]
+    fn validates_content_range_headers() {
+        assert_eq!(parse_content_range("bytes 0-99/1000"), Some((0, 99, Some(1000))));
+        assert_eq!(parse_content_range("bytes 100-199/*"), Some((100, 199, None)));
+        assert_eq!(parse_content_range("items 0-99/1000"), None);
+        assert_eq!(parse_content_range("bytes 200-100/1000"), None);
+        assert_eq!(parse_content_range("bytes */1000"), None);
+        assert_eq!(parse_content_range("malformed"), None);
+    }
+}
+
+pub fn parse_content_range(header_val: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = header_val.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start: u64 = start_s.trim().parse().ok()?;
+    let end: u64 = end_s.trim().parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        let t: u64 = total_part.trim().parse().ok()?;
+        if end >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some((start, end, total))
 }

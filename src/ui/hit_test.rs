@@ -40,7 +40,6 @@ pub enum HitTarget {
     Reload,
     Bookmark,
     ZoomReset,
-    Shield,
     Menu,
     FindPrev,
     FindNext,
@@ -66,7 +65,6 @@ pub struct UiLayout {
     pub address_edit_rect: Rect,
     pub bookmark_rect: Rect,
     pub zoom_rect: Option<Rect>,
-    pub shield_rect: Rect,
     pub menu_rect: Rect,
     pub progress_rect: Rect,
     pub bookmarks_bar_rect: Option<Rect>,
@@ -132,7 +130,7 @@ fn compute_right_toolbar_controls(
     btn_y2: i32,
     show_zoom: bool,
     include_win_freeze: bool,
-) -> (Rect, Option<Rect>, Rect, Option<Rect>, Rect, i32) {
+) -> (Rect, Option<Rect>, Option<Rect>, Rect, i32) {
     let menu_rect = Rect::new(w - 6 - BTN_SIZE, btn_y1, w - 6, btn_y2);
     let (win_freeze_opt, after_menu_left) = if include_win_freeze {
         let wr = Rect::new(menu_rect.left - 4 - BTN_SIZE, btn_y1, menu_rect.left - 4, btn_y2);
@@ -140,28 +138,21 @@ fn compute_right_toolbar_controls(
     } else {
         (None, menu_rect.left)
     };
-    let shield_rect = Rect::new(
-        after_menu_left - 6 - SHIELD_BTN_WIDTH,
-        btn_y1,
-        after_menu_left - 6,
-        btn_y2,
-    );
     let (zoom_rect, next_right) = if show_zoom {
         let zr = Rect::new(
-            shield_rect.left - 6 - ZOOM_BTN_WIDTH,
+            after_menu_left - 6 - ZOOM_BTN_WIDTH,
             btn_y1,
-            shield_rect.left - 6,
+            after_menu_left - 6,
             btn_y2,
         );
         (Some(zr), zr.left)
     } else {
-        (None, shield_rect.left)
+        (None, after_menu_left)
     };
     let bookmark_rect = Rect::new(next_right - 6 - BTN_SIZE, btn_y1, next_right - 6, btn_y2);
     (
         menu_rect,
         win_freeze_opt,
-        shield_rect,
         zoom_rect,
         bookmark_rect,
         bookmark_rect.left,
@@ -322,7 +313,7 @@ fn compute_horizontal(
         btn_y2,
     );
 
-    let (menu_rect, _, shield_rect, zoom_rect, bookmark_rect, right_edge) =
+    let (menu_rect, _, zoom_rect, bookmark_rect, right_edge) =
         compute_right_toolbar_controls(w, btn_y1, btn_y2, show_zoom, false);
 
     let addr_left = reload_rect.right + 8;
@@ -362,7 +353,6 @@ fn compute_horizontal(
         address_edit_rect,
         bookmark_rect,
         zoom_rect,
-        shield_rect,
         menu_rect,
         progress_rect,
         bookmarks_bar_rect,
@@ -408,7 +398,7 @@ fn compute_vertical(
         btn_y2,
     );
 
-    let (menu_rect, win_freeze_opt, shield_rect, zoom_rect, bookmark_rect, right_edge) =
+    let (menu_rect, win_freeze_opt, zoom_rect, bookmark_rect, right_edge) =
         compute_right_toolbar_controls(w, btn_y1, btn_y2, show_zoom, true);
     let window_freeze_rect = win_freeze_opt.unwrap_or(Rect::new(0, 0, 0, 0));
 
@@ -480,7 +470,6 @@ fn compute_vertical(
         address_edit_rect,
         bookmark_rect,
         zoom_rect,
-        shield_rect,
         menu_rect,
         progress_rect,
         bookmarks_bar_rect,
@@ -524,9 +513,6 @@ pub fn hit_test(ui: &UiLayout, x: i32, y: i32) -> HitTarget {
         if zr.contains(x, y) {
             return HitTarget::ZoomReset;
         }
-    }
-    if ui.shield_rect.contains(x, y) {
-        return HitTarget::Shield;
     }
     if ui.menu_rect.contains(x, y) {
         return HitTarget::Menu;
@@ -651,10 +637,6 @@ mod tests {
         assert_eq!(
             hit_test(&ui, ui.bookmark_rect.left + 5, ui.bookmark_rect.top + 5),
             HitTarget::Bookmark
-        );
-        assert_eq!(
-            hit_test(&ui, ui.shield_rect.left + 5, ui.shield_rect.top + 5),
-            HitTarget::Shield
         );
         assert_eq!(
             hit_test(&ui, ui.menu_rect.left + 5, ui.menu_rect.top + 5),

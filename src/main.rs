@@ -76,6 +76,7 @@ fn main() {
         resolve_startup_arg(&raw, &config.search_engine_url, &config.homepage)
     });
 
+    let browser_args = config.build_browser_args();
     let app = BrowserApp::init(
         config,
         adblock,
@@ -89,7 +90,7 @@ fn main() {
     BrowserApp::open_new_window(&app, initial_url, is_private);
 
     let app_weak = Rc::downgrade(&app);
-    let _ = create_shared_environment(&webview_data_dir(), enable_extensions, move |res| {
+    let _ = create_shared_environment(&webview_data_dir(), enable_extensions, &browser_args, move |res| {
         if let Ok(env) = res {
             if let Some(app_rc) = app_weak.upgrade() {
                 BrowserApp::set_environment(&app_rc, env);

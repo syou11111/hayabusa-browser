@@ -433,7 +433,13 @@ impl UserscriptManager {
     }
 
     /// Builds a self-contained JS injection bundle for all enabled scripts matching `url`.
+    #[allow(dead_code)]
     pub fn build_injection_bundle(&self, url: &str) -> Option<String> {
+        self.build_injection_bundle_with_token(url).map(|(b, _)| b)
+    }
+
+    /// Builds a self-contained JS injection bundle and a fresh CSPRNG bridge token.
+    pub fn build_injection_bundle_with_token(&self, url: &str) -> Option<(String, String)> {
         let matched: Vec<Userscript> = {
             let guard = self.inner.lock().unwrap();
             guard
@@ -447,24 +453,28 @@ impl UserscriptManager {
             return None;
         }
 
-        let mut bundle = String::from(
-            r#"(function(){
-  if (!window.__hbGmXhrMap) {
+        let token = generate_bridge_token();
+        let token_json = serde_json::to_string(&token).unwrap_or_else(|_| "\"\"".to_string());
+
+        let mut bundle = format!(
+            r#"(function(){{
+  const __hbToken = {token_json};
+  if (!window.__hbGmXhrMap) {{
     window.__hbGmXhrMap = new Map();
     window.__hbGmXhrSeq = 1;
-    window.__hbGmXhrResolve = function(id, res) {
+    window.__hbGmXhrResolve = function(id, res) {{
       const cb = window.__hbGmXhrMap.get(id);
       if (!cb) return;
       window.__hbGmXhrMap.delete(id);
-      try {
-        if (res.error) {
+      try {{
+        if (res.error) {{
           if (typeof cb.onerror === "function") cb.onerror(res);
-        } else {
+        }} else {{
           if (typeof cb.onload === "function") cb.onload(res);
-        }
-      } catch (e) { console.error("[Hayabusa GM_xhr]", e); }
-    };
-  }
+        }}
+      }} catch (e) {{ console.error("[Hayabusa GM_xhr]", e); }}
+    }};
+  }}
 "#,
         );
 
@@ -517,7 +527,7 @@ impl UserscriptManager {
     function GM_setClipboard(text) {{
       try {{
         if (window.chrome && window.chrome.webview) {{
-          window.chrome.webview.postMessage(JSON.stringify({{ __hb_gm: "clipboard", text: String(text || "") }}));
+          window.chrome.webview.postMessage(JSON.stringify({{ __hb_gm: "clipboard", token: __hbToken, text: String(text || "") }}));
         }}
       }} catch {{}}
     }}
@@ -525,7 +535,7 @@ impl UserscriptManager {
       const active = (typeof opts === "boolean") ? !opts : (opts && typeof opts.active === "boolean" ? opts.active : true);
       try {{
         if (window.chrome && window.chrome.webview) {{
-          window.chrome.webview.postMessage(JSON.stringify({{ __hb_gm: "open_tab", url: String(url || ""), active }}));
+          window.chrome.webview.postMessage(JSON.stringify({{ __hb_gm: "open_tab", token: __hbToken, url: String(url || ""), active }}));
         }}
       }} catch {{}}
     }}
@@ -537,6 +547,7 @@ impl UserscriptManager {
         if (window.chrome && window.chrome.webview) {{
           window.chrome.webview.postMessage(JSON.stringify({{
             __hb_gm: "xhr",
+            token: __hbToken,
             reqId,
             method: String(details.method || "GET"),
             url: String(details.url),
@@ -574,19 +585,79 @@ impl UserscriptManager {
         }
 
         bundle.push_str("})();");
-        Some(bundle)
+        Some((bundle, token))
     }
+}
+
+pub fn generate_bridge_token() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = ((nanos >> ((i % 16) * 8)) as u8) ^ ((i as u8).wrapping_mul(0x5a));
+        }
+    }
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ba = a.as_bytes();
+    let bb = b.as_bytes();
+    if ba.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ba.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn is_allowed_web_url(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn same_http_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (Url::parse(a), Url::parse(b)) else {
+        return false;
+    };
+    if !matches!(ua.scheme(), "http" | "https") || !matches!(ub.scheme(), "http" | "https") {
+        return false;
+    }
+    ua.origin() == ub.origin()
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "__hb_gm")]
 pub enum GmWebMessage {
     #[serde(rename = "clipboard")]
-    Clipboard { text: String },
+    Clipboard {
+        #[serde(default)]
+        token: String,
+        text: String,
+    },
     #[serde(rename = "open_tab")]
-    OpenTab { url: String, active: bool },
+    OpenTab {
+        #[serde(default)]
+        token: String,
+        url: String,
+        active: bool,
+    },
     #[serde(rename = "xhr")]
     Xhr {
+        #[serde(default)]
+        token: String,
         #[serde(rename = "reqId")]
         req_id: u64,
         method: String,
@@ -595,6 +666,17 @@ pub enum GmWebMessage {
         headers: HashMap<String, String>,
         data: Option<String>,
     },
+}
+
+impl GmWebMessage {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn token(&self) -> &str {
+        match self {
+            Self::Clipboard { token, .. }
+            | Self::OpenTab { token, .. }
+            | Self::Xhr { token, .. } => token,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -615,6 +697,15 @@ pub fn execute_gm_xhr(
     headers: &HashMap<String, String>,
     data: Option<&str>,
 ) -> GmXhrResponse {
+    if !is_allowed_web_url(url) {
+        return GmXhrResponse {
+            status: 0,
+            status_text: String::new(),
+            response_text: String::new(),
+            final_url: url.to_string(),
+            error: Some("Blocked URL scheme".to_string()),
+        };
+    }
     let parsed_method = Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
         .unwrap_or(Method::GET);
     let client = match Client::builder()
@@ -742,6 +833,61 @@ console.log("hi");
         assert!(after_del.is_empty());
         assert_eq!(mgr.counts(), (0, 0));
         assert!(!created.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bridge_token_and_origin_validation() {
+        let t1 = generate_bridge_token();
+        let t2 = generate_bridge_token();
+        assert_eq!(t1.len(), 32);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+
+        assert!(constant_time_eq(&t1, &t1));
+        assert!(!constant_time_eq(&t1, &t2));
+        assert!(!constant_time_eq("abc", "abcd"));
+
+        assert!(is_allowed_web_url("https://example.com/path"));
+        assert!(is_allowed_web_url("http://localhost:8080/"));
+        assert!(!is_allowed_web_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_allowed_web_url("javascript:alert(1)"));
+        assert!(!is_allowed_web_url("data:text/html,hi"));
+
+        assert!(same_http_origin(
+            "https://example.com/a?x=1",
+            "https://example.com/b#y"
+        ));
+        assert!(!same_http_origin(
+            "https://example.com:8443/a",
+            "https://example.com/a"
+        ));
+        assert!(!same_http_origin(
+            "http://example.com/a",
+            "https://example.com/a"
+        ));
+        assert!(!same_http_origin(
+            "https://evil.com/a",
+            "https://example.com/a"
+        ));
+    }
+
+    #[test]
+    fn injection_bundle_embeds_token_and_parses_gm_message() {
+        let tmp = std::env::temp_dir().join(format!("hb_us_tok_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mgr = UserscriptManager::new(tmp.clone(), &[]);
+        let _ = mgr.create_sample_script().unwrap();
+
+        let (bundle, token) = mgr
+            .build_injection_bundle_with_token("https://example.com/page")
+            .unwrap();
+        assert!(bundle.contains(&token));
+
+        let raw = format!(r#"{{"__hb_gm":"clipboard","token":"{token}","text":"hello"}}"#);
+        let parsed: GmWebMessage = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.token(), token);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -3,15 +3,13 @@ use crate::clipboard::set_clipboard_text;
 use crate::companion::{
     CompanionCommand, CompanionServer, CompanionSnapshot, CompanionTab, WM_HAYABUSA_COMPANION_CMD,
 };
-use crate::config::{AppConfig, TabLayout, ThemeMode};
-use crate::downloader::{
-    DownloadManager, DownloadStatus, WM_HAYABUSA_DOWNLOAD_UPDATE, format_bytes,
-};
+use crate::config::{AppConfig, PerformanceProfile, TabLayout, ThemeMode};
+use crate::downloader::{DownloadManager, DownloadStatus, WM_HAYABUSA_DOWNLOAD_UPDATE};
 use crate::extension::{
     ChromeTabInfo, ExtBridgeMessage, ExtensionManager, build_popup_chrome_bridge_js,
     download_and_extract_cws,
 };
-use crate::navigation::{extract_domain, resolve_input};
+use crate::navigation::resolve_input;
 use crate::palette::{PaletteCommand, PaletteItemKind, build_palette_items};
 use crate::storage::{BookmarkBarEntry, Storage};
 use crate::tab_manager::{TabId, TabLifecycle, WindowTabs, next_zoom_in, next_zoom_out};
@@ -20,13 +18,18 @@ use crate::ui::hit_test::{HitTarget, Rect, UiLayout, compute_layout, hit_test};
 use crate::ui::popup::{
     AutocompletePopup, BookmarkPopupAction, BookmarksPopup, CommandPalettePopup,
     ExtensionHostPopup, ExtensionPopupAction, ExtensionsPopup, KebabAction, KebabMenuPopup,
-    MenuEntry, QrDialogPopup, UserscriptPopupAction, UserscriptsPopup,
-    WM_HAYABUSA_AUTOCOMPLETE_PICK, WM_HAYABUSA_BOOKMARK_ACTION, WM_HAYABUSA_EXTENSION_ACTION,
-    WM_HAYABUSA_EXT_HOST_CLOSE, WM_HAYABUSA_MENU_EXEC, WM_HAYABUSA_PALETTE_EXEC,
-    WM_HAYABUSA_PALETTE_QUERY, WM_HAYABUSA_QR_STOP, WM_HAYABUSA_USERSCRIPT_ACTION,
+    MenuEntry, PerformancePopup, PerformancePopupAction, QrDialogPopup, UserscriptPopupAction,
+    UserscriptsPopup, WM_HAYABUSA_AUTOCOMPLETE_PICK, WM_HAYABUSA_BOOKMARK_ACTION,
+    WM_HAYABUSA_EXTENSION_ACTION, WM_HAYABUSA_EXT_HOST_CLOSE, WM_HAYABUSA_MENU_EXEC,
+    WM_HAYABUSA_PALETTE_EXEC, WM_HAYABUSA_PALETTE_QUERY, WM_HAYABUSA_PERFORMANCE_ACTION,
+    WM_HAYABUSA_QR_STOP, WM_HAYABUSA_USERSCRIPT_ACTION,
 };
 use crate::ui::theme::Palette;
-use crate::userscript::{GmWebMessage, GmXhrResponse, UserscriptManager, execute_gm_xhr};
+use crate::ui::win32_helpers::{get_xy, read_edit_text, trim_process_working_set};
+use crate::userscript::{
+    GmWebMessage, GmXhrResponse, UserscriptManager, constant_time_eq, execute_gm_xhr,
+    is_allowed_web_url, same_http_origin,
+};
 use crate::webview::{
     ExtensionPopupWebView, ShortcutAction, TabWebView, TabWebViewCallbacks, WM_HAYABUSA_SHORTCUT,
     load_browser_extension, match_shortcut, remove_browser_extension, set_browser_extension_enabled,
@@ -38,14 +41,11 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC,
-    DeleteObject, DrawTextW, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, Ellipse, FF_SWISS, FillRect, FrameRect, HBRUSH, HDC, HFONT, LineTo, MoveToEx,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, TRANSPARENT, BeginPaint, EndPaint, InvalidateRect,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, EndPaint, FF_SWISS, HBRUSH, HDC, HFONT,
+    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
@@ -55,10 +55,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CallWindowProcW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, ES_AUTOHSCROLL, ES_LEFT, GWLP_WNDPROC, GetClientRect, GetWindowTextLengthW,
-    GetWindowTextW, HICON, HMENU, IDC_ARROW, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW,
+    DestroyWindow, ES_AUTOHSCROLL, ES_LEFT, GWLP_WNDPROC, GetClientRect,
+    HICON, HMENU, IDC_ARROW, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW,
     LoadImageW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_HIDE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer,
+    RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR,
     WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN,
@@ -153,6 +153,7 @@ impl BrowserApp {
             )
         };
 
+        adblock.set_eco_media_mode(config.eco_media_mode);
         let app = Rc::new(RefCell::new(Self {
             config,
             adblock,
@@ -341,10 +342,12 @@ pub struct BrowserWindow {
     pub bookmarks_popup: Option<BookmarksPopup>,
     pub userscripts_popup: Option<UserscriptsPopup>,
     pub extensions_popup: Option<ExtensionsPopup>,
+    pub performance_popup: Option<PerformancePopup>,
     pub ext_host_popup: Option<ExtensionHostPopup>,
     pub ext_popup_webview: Option<ExtensionPopupWebView>,
     pub is_private: bool,
     pub is_frozen: bool,
+    pub is_minimized: bool,
     pub download_bar_open: bool,
     pub bookmarks_bar_visible: bool,
     pub bookmark_bar_items: Vec<BookmarkBarEntry>,
@@ -354,6 +357,7 @@ pub struct BrowserWindow {
     pending_ext_bridge: Arc<Mutex<Vec<String>>>,
     pub tabs: WindowTabs,
     pub webviews: HashMap<TabId, TabWebView>,
+    pub gm_tokens: HashMap<TabId, (String, String)>,
     pub pending_creation: HashMap<TabId, bool>,
     pub tab_layout: TabLayout,
     pub theme: ThemeMode,
@@ -394,10 +398,12 @@ impl BrowserWindow {
             bookmarks_popup: None,
             userscripts_popup: None,
             extensions_popup: None,
+            performance_popup: None,
             ext_host_popup: None,
             ext_popup_webview: None,
             is_private,
             is_frozen: false,
+            is_minimized: false,
             download_bar_open: false,
             bookmarks_bar_visible,
             bookmark_bar_items,
@@ -407,6 +413,7 @@ impl BrowserWindow {
             pending_ext_bridge: Arc::new(Mutex::new(Vec::new())),
             tabs: WindowTabs::new(initial_url),
             webviews: HashMap::new(),
+            gm_tokens: HashMap::new(),
             pending_creation: HashMap::new(),
             tab_layout,
             theme,
@@ -560,6 +567,13 @@ impl BrowserWindow {
             font_small,
         ));
         self.extensions_popup = Some(ExtensionsPopup::new(
+            hinstance,
+            self.hwnd,
+            self.theme,
+            font,
+            font_small,
+        ));
+        self.performance_popup = Some(PerformancePopup::new(
             hinstance,
             self.hwnd,
             self.theme,
@@ -829,6 +843,7 @@ impl BrowserWindow {
             on_navigation_starting: Box::new(move |id, uri| {
                 if let Some(rc) = w1.upgrade() {
                     let mut w = rc.borrow_mut();
+                    w.gm_tokens.remove(&id);
                     let is_active = w.tabs.active_tab().map(|t| t.id == id).unwrap_or(false);
                     if let Some(t) = w.tabs.tab_mut_by_id(id) {
                         t.is_loading = true;
@@ -859,9 +874,17 @@ impl BrowserWindow {
                     None
                 };
                 if let Some((rc, url)) = inject_url {
+                    let (_, eco_on) = adblock_badge_and_eco_state(&url);
+                    if eco_on {
+                        let w = rc.borrow();
+                        if let Some(wv) = w.webviews.get(&id) {
+                            wv.set_eco_media_enabled(true);
+                        }
+                    }
                     if let Some(us) = get_userscripts() {
-                        if let Some(bundle) = us.build_injection_bundle(&url) {
-                            let w = rc.borrow();
+                        if let Some((bundle, token)) = us.build_injection_bundle_with_token(&url) {
+                            let mut w = rc.borrow_mut();
+                            w.gm_tokens.insert(id, (token, url));
                             if let Some(wv) = w.webviews.get(&id) {
                                 wv.execute_script_fire_and_forget(&bundle);
                             }
@@ -958,19 +981,31 @@ impl BrowserWindow {
                     }
                 }
             }),
-            on_web_message: Box::new(move |tab_id, raw_msg| {
+            on_web_message: Box::new(move |tab_id, source_url, raw_msg| {
                 let Ok(gm) = serde_json::from_str::<GmWebMessage>(&raw_msg) else {
                     return;
                 };
                 let Some(rc) = w9.upgrade() else {
                     return;
                 };
+                let authorized = {
+                    let w = rc.borrow();
+                    w.gm_tokens.get(&tab_id).is_some_and(|(expected_tok, injected_url)| {
+                        same_http_origin(&source_url, injected_url)
+                            && constant_time_eq(gm.token(), expected_tok)
+                    })
+                };
+                if !authorized {
+                    return;
+                }
                 match gm {
-                    GmWebMessage::Clipboard { text } => {
+                    GmWebMessage::Clipboard { text, .. } => {
                         set_clipboard_text(&text);
                     }
-                    GmWebMessage::OpenTab { url, active } => {
-                        Self::open_tab(&rc, url, active);
+                    GmWebMessage::OpenTab { url, active, .. } => {
+                        if is_allowed_web_url(&url) {
+                            Self::open_tab(&rc, url, active);
+                        }
                     }
                     GmWebMessage::Xhr {
                         req_id,
@@ -978,7 +1013,11 @@ impl BrowserWindow {
                         url,
                         headers,
                         data,
+                        ..
                     } => {
+                        if !is_allowed_web_url(&url) {
+                            return;
+                        }
                         let (hwnd_raw, pending) = {
                             let w = rc.borrow();
                             (w.hwnd.0 as isize, w.pending_gm_xhr.clone())
@@ -1038,6 +1077,13 @@ impl BrowserWindow {
         sync_companion_snapshot();
     }
 
+    fn discard_tab_webview(&mut self, id: TabId) {
+        self.gm_tokens.remove(&id);
+        if let Some(wv) = self.webviews.remove(&id) {
+            wv.close();
+        }
+    }
+
     pub fn freeze_tab_at(win_rc: &Rc<RefCell<BrowserWindow>>, index: usize, force_discard: bool) {
         let (tab_id, was_suspended, has_wv) = {
             let w = win_rc.borrow();
@@ -1053,9 +1099,7 @@ impl BrowserWindow {
 
         if force_discard || was_suspended {
             let mut w = win_rc.borrow_mut();
-            if let Some(wv) = w.webviews.remove(&tab_id) {
-                wv.close();
-            }
+            w.discard_tab_webview(tab_id);
             if let Some(t) = w.tabs.tab_mut_by_id(tab_id) {
                 t.lifecycle = TabLifecycle::Discarded;
                 t.is_loading = false;
@@ -1132,9 +1176,7 @@ impl BrowserWindow {
             w.is_frozen = true;
             let ids: Vec<TabId> = w.webviews.keys().copied().collect();
             for id in ids {
-                if let Some(wv) = w.webviews.remove(&id) {
-                    wv.close();
-                }
+                w.discard_tab_webview(id);
                 if let Some(t) = w.tabs.tab_mut_by_id(id) {
                     t.lifecycle = TabLifecycle::Discarded;
                     t.is_loading = false;
@@ -1188,9 +1230,7 @@ impl BrowserWindow {
             let Some((removed, next_active)) = w.tabs.close_tab(index) else {
                 return;
             };
-            if let Some(wv) = w.webviews.remove(&removed.id) {
-                wv.close();
-            }
+            w.discard_tab_webview(removed.id);
             if next_active.is_none() {
                 true
             } else {
@@ -1621,6 +1661,7 @@ impl BrowserWindow {
                 PaletteCommand::ToggleCompanion => Self::open_companion_dialog(win_rc),
                 PaletteCommand::OpenUserscripts => Self::toggle_userscripts_popup(win_rc),
                 PaletteCommand::OpenExtensions => Self::toggle_extensions_popup(win_rc),
+                PaletteCommand::OpenPerformance => Self::toggle_performance_popup(win_rc),
                 PaletteCommand::ToggleWindowFreeze => Self::toggle_window_freeze(win_rc, false),
                 PaletteCommand::FreezeOtherTabs => Self::freeze_other_tabs(win_rc),
             },
@@ -1636,24 +1677,25 @@ impl BrowserWindow {
             if menu.is_visible() {
                 (Some(menu.clone()), w.cached_layout.menu_rect, Vec::new(), w.theme, true)
             } else {
-                let lite_active = APP_CTX.with(|cell| {
+                let (lite_active, eco_active) = APP_CTX.with(|cell| {
                     cell.try_borrow()
                         .ok()
                         .and_then(|b| {
-                            b.as_ref()
-                                .and_then(|a| a.try_borrow().ok().map(|app| app.adblock.is_lite_mode()))
+                            b.as_ref().and_then(|a| {
+                                a.try_borrow().ok().map(|app| {
+                                    (
+                                        app.adblock.is_lite_mode(),
+                                        app.adblock.is_eco_media_mode(),
+                                    )
+                                })
+                            })
                         })
-                        .unwrap_or(false)
+                        .unwrap_or((false, false))
                 });
                 let layout_label = if w.tab_layout == TabLayout::Horizontal {
                     "縦タブに切替".to_string()
                 } else {
                     "横タブに切替".to_string()
-                };
-                let lite_label = if lite_active {
-                    "⚡ 軽量モード: ON".to_string()
-                } else {
-                    "⚡ 軽量モード: OFF".to_string()
                 };
                 let theme_label = if w.theme == ThemeMode::Dark {
                     "☀ ライトテーマに切替".to_string()
@@ -1691,12 +1733,6 @@ impl BrowserWindow {
                         label: layout_label,
                         shortcut: "Ctrl+B",
                         highlight: false,
-                    },
-                    MenuEntry::Item {
-                        action: KebabAction::ToggleLiteMode,
-                        label: lite_label,
-                        shortcut: "Ctrl+Shift+L",
-                        highlight: lite_active,
                     },
                     MenuEntry::Item {
                         action: KebabAction::ToggleTheme,
@@ -1768,6 +1804,16 @@ impl BrowserWindow {
                         highlight: get_extensions().map(|e| e.counts().0 > 0).unwrap_or(false),
                     },
                     MenuEntry::Item {
+                        action: KebabAction::Performance,
+                        label: if eco_active || lite_active {
+                            "🌿 エコ設定 (ON)".to_string()
+                        } else {
+                            "🌿 エコ設定".to_string()
+                        },
+                        shortcut: "",
+                        highlight: eco_active || lite_active,
+                    },
+                    MenuEntry::Item {
                         action: KebabAction::ClearHistory,
                         label: "閲覧履歴を削除".to_string(),
                         shortcut: "",
@@ -1804,7 +1850,6 @@ impl BrowserWindow {
                 Self::handle_shortcut(win_rc, ShortcutAction::ReopenClosedTab)
             }
             KebabAction::ToggleLayout => Self::toggle_layout(win_rc),
-            KebabAction::ToggleLiteMode => Self::toggle_lite_mode(win_rc),
             KebabAction::ToggleTheme => Self::toggle_theme(win_rc),
             KebabAction::FindInPage => Self::open_find_bar(win_rc),
             KebabAction::CommandPalette => Self::open_command_palette(win_rc),
@@ -1814,6 +1859,7 @@ impl BrowserWindow {
             KebabAction::Companion => Self::open_companion_dialog(win_rc),
             KebabAction::Userscripts => Self::toggle_userscripts_popup(win_rc),
             KebabAction::Extensions => Self::toggle_extensions_popup(win_rc),
+            KebabAction::Performance => Self::toggle_performance_popup(win_rc),
             KebabAction::ClearHistory => {
                 if let Some(st) = get_storage() {
                     st.clear_history();
@@ -1898,6 +1944,160 @@ impl BrowserWindow {
         let popup_opt = win_rc.borrow().userscripts_popup.clone();
         if let Some(popup) = popup_opt {
             popup.refresh(us_mgr.list());
+        }
+    }
+
+    fn toggle_performance_popup(win_rc: &Rc<RefCell<BrowserWindow>>) {
+        let (popup_opt, anchor, theme, is_vis) = {
+            let w = win_rc.borrow();
+            if let Some(ref ac) = w.autocomplete {
+                ac.hide();
+            }
+            if let Some(ref menu) = w.kebab_menu {
+                menu.hide();
+            }
+            if let Some(ref bm) = w.bookmarks_popup {
+                bm.hide();
+            }
+            if let Some(ref us) = w.userscripts_popup {
+                us.hide();
+            }
+            if let Some(ref ex) = w.extensions_popup {
+                ex.hide();
+            }
+            let Some(ref perf) = w.performance_popup else {
+                return;
+            };
+            (Some(perf.clone()), w.cached_layout.menu_rect, w.theme, perf.is_visible())
+        };
+        if let Some(popup) = popup_opt {
+            if is_vis {
+                popup.hide();
+            } else {
+                let (prof, custom, eco_media, lite_mode) = APP_CTX.with(|cell| {
+                    if let Some(app_rc) = cell.borrow().as_ref() {
+                        let app = app_rc.borrow();
+                        (
+                            app.config.performance_profile,
+                            app.config.custom_perf.clone(),
+                            app.adblock.is_eco_media_mode(),
+                            app.adblock.is_lite_mode(),
+                        )
+                    } else {
+                        (PerformanceProfile::Balanced, Default::default(), false, false)
+                    }
+                });
+                popup.show(anchor, prof, custom, eco_media, lite_mode, theme);
+            }
+        }
+    }
+
+    fn handle_performance_action(win_rc: &Rc<RefCell<BrowserWindow>>) {
+        let action = win_rc
+            .borrow()
+            .performance_popup
+            .as_ref()
+            .and_then(|p| p.take_action());
+        let Some(action) = action else {
+            return;
+        };
+
+        match action {
+            PerformancePopupAction::ToggleEcoMedia => {
+                Self::toggle_eco_media_mode(win_rc);
+                Self::refresh_performance_popup(win_rc);
+                return;
+            }
+            PerformancePopupAction::ToggleLiteMode => {
+                Self::toggle_lite_mode(win_rc);
+                Self::refresh_performance_popup(win_rc);
+                return;
+            }
+            PerformancePopupAction::RestartNow => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).spawn();
+                }
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let updated = APP_CTX.with(|cell| {
+            let mut b = cell.borrow_mut();
+            let app_rc = b.as_mut()?;
+            let mut app = app_rc.borrow_mut();
+            match action {
+                PerformancePopupAction::ToggleEcoMedia
+                | PerformancePopupAction::ToggleLiteMode
+                | PerformancePopupAction::RestartNow => {}
+                PerformancePopupAction::SelectProfile(p) => {
+                    app.config.performance_profile = p;
+                }
+                PerformancePopupAction::CycleRendererLimit => {
+                    app.config.performance_profile = PerformanceProfile::Custom;
+                    app.config.custom_perf.renderer_limit = match app.config.custom_perf.renderer_limit {
+                        2 => 4,
+                        4 => 0,
+                        _ => 2,
+                    };
+                }
+                PerformancePopupAction::ToggleProcessPerSite => {
+                    app.config.performance_profile = PerformanceProfile::Custom;
+                    app.config.custom_perf.process_per_site = !app.config.custom_perf.process_per_site;
+                }
+                PerformancePopupAction::ToggleLowEndMode => {
+                    app.config.performance_profile = PerformanceProfile::Custom;
+                    app.config.custom_perf.low_end_mode = !app.config.custom_perf.low_end_mode;
+                }
+                PerformancePopupAction::ToggleOptimizeJsSize => {
+                    app.config.performance_profile = PerformanceProfile::Custom;
+                    app.config.custom_perf.optimize_js_size = !app.config.custom_perf.optimize_js_size;
+                }
+                PerformancePopupAction::ToggleDisableSpareRenderer => {
+                    app.config.performance_profile = PerformanceProfile::Custom;
+                    app.config.custom_perf.disable_spare_renderer = !app.config.custom_perf.disable_spare_renderer;
+                }
+                PerformancePopupAction::ToggleDisableBfCache => {
+                    app.config.performance_profile = PerformanceProfile::Custom;
+                    app.config.custom_perf.disable_bf_cache = !app.config.custom_perf.disable_bf_cache;
+                }
+                PerformancePopupAction::SaveExtraArgs(txt) => {
+                    app.config.performance_profile = PerformanceProfile::Custom;
+                    app.config.custom_perf.extra_browser_args = txt.trim().to_string();
+                }
+            }
+            app.config.save();
+            Some(())
+        });
+
+        if updated.is_some() {
+            Self::refresh_performance_popup(win_rc);
+        }
+    }
+
+    fn refresh_performance_popup(win_rc: &Rc<RefCell<BrowserWindow>>) {
+        let info = APP_CTX.with(|cell| {
+            let b = cell.borrow();
+            let app_rc = b.as_ref()?;
+            let app = app_rc.borrow();
+            Some((
+                app.config.performance_profile,
+                app.config.custom_perf.clone(),
+                app.adblock.is_eco_media_mode(),
+                app.adblock.is_lite_mode(),
+            ))
+        });
+        if let Some((prof, custom, eco_media, lite_mode)) = info {
+            let (popup_opt, theme) = {
+                let w = win_rc.borrow();
+                (w.performance_popup.clone(), w.theme)
+            };
+            if let Some(popup) = popup_opt {
+                popup.update(prof, custom, eco_media, lite_mode, theme);
+            }
         }
     }
 
@@ -2677,20 +2877,64 @@ impl BrowserWindow {
         w.repaint();
     }
 
+    fn sync_resource_filters(win_rc: &Rc<RefCell<BrowserWindow>>) {
+        let filter_needed = APP_CTX.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|b| {
+                    b.as_ref().and_then(|a| {
+                        a.try_borrow()
+                            .ok()
+                            .map(|app| app.adblock.is_lite_mode() || app.adblock.is_eco_media_mode())
+                    })
+                })
+                .unwrap_or(false)
+        });
+        let w = win_rc.borrow();
+        for wv in w.webviews.values() {
+            wv.set_resource_filter_enabled(filter_needed);
+        }
+    }
+
     fn toggle_lite_mode(win_rc: &Rc<RefCell<BrowserWindow>>) {
-        let new_lite = APP_CTX.with(|cell| {
+        APP_CTX.with(|cell| {
+            let b = cell.borrow();
+            let Some(app_rc) = b.as_ref() else {
+                return;
+            };
+            let mut app = app_rc.borrow_mut();
+            let active = app.adblock.toggle_lite_mode();
+            app.config.lite_mode = active;
+        });
+        Self::sync_resource_filters(win_rc);
+        {
+            let w = win_rc.borrow();
+            if let Some(t) = w.tabs.active_tab() {
+                if let Some(wv) = w.webviews.get(&t.id) {
+                    wv.reload();
+                }
+            }
+            w.repaint();
+        }
+    }
+
+    fn toggle_eco_media_mode(win_rc: &Rc<RefCell<BrowserWindow>>) {
+        let active = APP_CTX.with(|cell| {
             let b = cell.borrow();
             let Some(app_rc) = b.as_ref() else {
                 return false;
             };
             let mut app = app_rc.borrow_mut();
-            let active = app.adblock.toggle_lite_mode();
-            app.config.lite_mode = active;
+            let active = app.adblock.toggle_eco_media_mode();
+            app.config.eco_media_mode = active;
             active
         });
-        let _ = new_lite;
+        Self::sync_resource_filters(win_rc);
         {
             let w = win_rc.borrow();
+            for wv in w.webviews.values() {
+                wv.set_eco_media_enabled(active);
+            }
             if let Some(t) = w.tabs.active_tab() {
                 if let Some(wv) = w.webviews.get(&t.id) {
                     wv.reload();
@@ -2753,24 +2997,27 @@ impl BrowserWindow {
                 .as_ref()
                 .map(|a| {
                     let cfg = &a.borrow().config;
-                    (cfg.max_loaded_tabs, cfg.suspend_after_secs)
+                    if cfg.performance_profile == PerformanceProfile::UltraLight {
+                        (cfg.max_loaded_tabs.min(4), cfg.suspend_after_secs.min(25))
+                    } else {
+                        (cfg.max_loaded_tabs, cfg.suspend_after_secs)
+                    }
                 })
-                .unwrap_or((12, 180))
+                .unwrap_or((6, 60))
         });
 
         let to_discard = win_rc.borrow().tabs.select_tabs_to_discard(max_loaded);
         if !to_discard.is_empty() {
             let mut w = win_rc.borrow_mut();
             for id in to_discard {
-                if let Some(wv) = w.webviews.remove(&id) {
-                    wv.close();
-                }
+                w.discard_tab_webview(id);
                 if let Some(t) = w.tabs.tab_mut_by_id(id) {
                     t.lifecycle = TabLifecycle::Discarded;
                     t.is_loading = false;
                 }
             }
             w.repaint();
+            trim_process_working_set();
         }
 
         let to_suspend = win_rc
@@ -2799,640 +3046,42 @@ impl BrowserWindow {
             }
         }
     }
+}
 
-    fn paint(&self, hdc_screen: HDC, width: i32, height: i32, font_ui: HFONT, font_small: HFONT) {
-        let p = Palette::for_mode(self.theme);
-        let ui = &self.cached_layout;
-
-        unsafe {
-            let mem_dc = CreateCompatibleDC(Some(hdc_screen));
-            let bmp = CreateCompatibleBitmap(hdc_screen, width, height);
-            let old_bmp = SelectObject(mem_dc, bmp.into());
-            let old_font = SelectObject(mem_dc, font_ui.into());
-            SetBkMode(mem_dc, TRANSPARENT);
-
-            // Fill chrome background
-            fill_rect(mem_dc, Rect::new(0, 0, width, height), p.bg);
-
-            // Toolbar surface
-            let tb_top = if self.tab_layout == TabLayout::Horizontal {
-                crate::ui::theme::TAB_BAR_HEIGHT
-            } else {
-                0
-            };
-            let tb_rect = Rect::new(0, tb_top, width, tb_top + crate::ui::theme::TOOLBAR_HEIGHT);
-            fill_rect(mem_dc, tb_rect, p.surface);
-            draw_hline(mem_dc, 0, width, tb_rect.bottom - 1, p.border);
-
-            // Sidebar surface in vertical mode
-            if let Some(sb) = ui.sidebar_rect {
-                fill_rect(mem_dc, sb, p.bg);
-                draw_vline(mem_dc, sb.right - 1, sb.top, sb.bottom, p.border);
-            }
-
-            // Draw tabs
-            let list_clip_top = if ui.sidebar_rect.is_some() {
-                ui.new_tab_rect.bottom + 2
-            } else {
-                0
-            };
-
-            for (idx, (tab, rect)) in self.tabs.tabs.iter().zip(ui.tab_rects.iter()).enumerate() {
-                if rect.bottom <= list_clip_top {
-                    continue;
-                }
-                let is_active = idx == self.tabs.active_index;
-                let is_hover = matches!(
-                    self.hover_target,
-                    HitTarget::Tab(h) | HitTarget::TabFreeze(h) | HitTarget::TabClose(h) if h == idx
-                );
-                let tab_bg = if is_active {
-                    p.tab_active
-                } else if is_hover {
-                    p.tab_hover
-                } else {
-                    p.bg
-                };
-                fill_rect(mem_dc, *rect, tab_bg);
-                if is_active {
-                    // Subtle accent indicator bar (purple when in private mode)
-                    let accent = if self.is_private {
-                        p.private_accent
-                    } else {
-                        p.accent
-                    };
-                    let ind = if self.tab_layout == TabLayout::Horizontal {
-                        Rect::new(rect.left, rect.top, rect.right, rect.top + 2)
-                    } else {
-                        Rect::new(rect.left, rect.top + 4, rect.left + 3, rect.bottom - 4)
-                    };
-                    fill_rect(mem_dc, ind, accent);
-                }
-
-                // Lifecycle status dot
-                let dot_color = match tab.lifecycle {
-                    TabLifecycle::Active => p.dot_active,
-                    TabLifecycle::Suspended => p.dot_suspended,
-                    TabLifecycle::Discarded | TabLifecycle::Unloaded => p.dot_discarded,
-                };
-                let cy = (rect.top + rect.bottom) / 2;
-                let cx = rect.left + 11;
-                draw_dot(mem_dc, cx, cy, 3, dot_color);
-
-                // Title text
-                let close_r = ui.tab_close_rects[idx];
-                let freeze_r_opt = ui.tab_freeze_rects.get(idx).and_then(|r| *r);
-                let text_right = freeze_r_opt.map(|fr| fr.left - 2).unwrap_or(close_r.left - 2);
-                let text_r = Rect::new(rect.left + 20, rect.top, text_right, rect.bottom);
-                let is_tab_frozen =
-                    matches!(tab.lifecycle, TabLifecycle::Suspended | TabLifecycle::Discarded);
-                let label = if tab.pinned {
-                    format!("📌 {}", tab.title)
-                } else if tab.is_audio_playing {
-                    format!("🔊 {}", tab.title)
-                } else {
-                    tab.title.clone()
-                };
-                let text_color = if is_active && !is_tab_frozen {
-                    p.text
-                } else {
-                    p.text_muted
-                };
-                draw_text(mem_dc, &label, text_r, text_color, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-                // Tab freeze button ❄ (next to ×)
-                if let Some(fr) = freeze_r_opt {
-                    let fr_hover = self.hover_target == HitTarget::TabFreeze(idx);
-                    if fr_hover {
-                        fill_rect(mem_dc, fr, p.surface);
-                    }
-                    let fr_color = if fr_hover || is_tab_frozen {
-                        p.accent
-                    } else {
-                        p.text_muted
-                    };
-                    draw_text(mem_dc, "❄", fr, fr_color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-
-                // Close button ×
-                let close_hover = self.hover_target == HitTarget::TabClose(idx);
-                let close_color = if close_hover { p.text } else { p.text_muted };
-                draw_text(mem_dc, "×", close_r, close_color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            }
-
-            // New tab button
-            let new_tab_bg = if self.hover_target == HitTarget::NewTab {
-                p.tab_hover
-            } else {
-                p.surface
-            };
-            fill_rect(mem_dc, ui.new_tab_rect, new_tab_bg);
-            let new_tab_label = if ui.sidebar_rect.is_some() {
-                "+ New Tab"
-            } else {
-                "+"
-            };
-            draw_text(mem_dc, new_tab_label, ui.new_tab_rect, p.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-            // Window freeze button (below minimize button in horizontal mode, or toolbar in vertical mode)
-            {
-                SelectObject(mem_dc, font_small.into());
-                let wf_r = ui.window_freeze_rect;
-                let wf_hover = self.hover_target == HitTarget::WindowFreeze;
-                let wf_bg = if self.is_frozen {
-                    p.tab_active
-                } else if wf_hover {
-                    p.tab_hover
-                } else {
-                    p.surface
-                };
-                fill_rect(mem_dc, wf_r, wf_bg);
-                draw_rect_border(
-                    mem_dc,
-                    wf_r,
-                    if self.is_frozen || wf_hover { p.accent } else { p.border },
-                );
-                let wf_label = if ui.sidebar_rect.is_some() {
-                    "❄"
-                } else if self.is_frozen {
-                    "❄ 復帰"
-                } else {
-                    "❄ 凍結"
-                };
-                let wf_color = if self.is_frozen || wf_hover {
-                    p.accent
-                } else {
-                    p.text_muted
-                };
-                draw_text(mem_dc, wf_label, wf_r, wf_color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                SelectObject(mem_dc, font_ui.into());
-            }
-
-            // Nav buttons
-            let (can_back, can_fwd, is_loading, blocked, active_url, zoom_factor) = self
-                .tabs
-                .active_tab()
-                .map(|t| {
-                    (
-                        t.can_go_back,
-                        t.can_go_forward,
-                        t.is_loading,
-                        t.blocked_count,
-                        t.url.as_str(),
-                        t.zoom_factor,
-                    )
-                })
-                .unwrap_or((false, false, false, 0, "", 1.0));
-
-            draw_nav_button(mem_dc, ui.back_rect, "←", can_back, self.hover_target == HitTarget::Back, &p);
-            draw_nav_button(mem_dc, ui.forward_rect, "→", can_fwd, self.hover_target == HitTarget::Forward, &p);
-            draw_nav_button(
-                mem_dc,
-                ui.reload_rect,
-                if is_loading { "✕" } else { "↻" },
-                true,
-                self.hover_target == HitTarget::Reload,
-                &p,
-            );
-
-            // Address bar box
-            fill_rect(mem_dc, ui.address_box_rect, p.address_bg);
-            draw_rect_border(mem_dc, ui.address_box_rect, p.border);
-
-            // Bookmark star button
-            let is_bookmarked = get_storage()
-                .map(|st| st.is_bookmarked(active_url))
-                .unwrap_or(false);
-            let bm_bg = if self.hover_target == HitTarget::Bookmark {
-                p.tab_hover
-            } else {
-                p.surface
-            };
-            fill_rect(mem_dc, ui.bookmark_rect, bm_bg);
-            draw_rect_border(mem_dc, ui.bookmark_rect, p.border);
-            let bm_icon = if is_bookmarked { "★" } else { "☆" };
-            let bm_color = if is_bookmarked { p.lite_on } else { p.text_muted };
-            draw_text(
-                mem_dc,
-                bm_icon,
-                ui.bookmark_rect,
-                bm_color,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            // Zoom badge (shown when zoom != 100%)
-            if let Some(zr) = ui.zoom_rect {
-                SelectObject(mem_dc, font_small.into());
-                let pct = (zoom_factor * 100.0).round() as i32;
-                let zoom_label = format!("{pct}%");
-                draw_button(mem_dc, zr, &zoom_label, self.hover_target == HitTarget::ZoomReset, &p);
-            }
-
-            // Shield badge
-            let (shield_active, lite_active) = APP_CTX.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|b| {
-                        b.as_ref().and_then(|a| {
-                            a.try_borrow().ok().map(|app| {
-                                (
-                                    app.adblock.is_shield_active_for(active_url),
-                                    app.adblock.is_lite_mode(),
-                                )
-                            })
-                        })
-                    })
-                    .unwrap_or((true, false))
-            });
-            SelectObject(mem_dc, font_small.into());
-            let shield_bg = if self.hover_target == HitTarget::Shield {
-                p.tab_hover
-            } else {
-                p.surface
-            };
-            fill_rect(mem_dc, ui.shield_rect, shield_bg);
-            draw_rect_border(mem_dc, ui.shield_rect, p.border);
-            let shield_text = if shield_active {
-                format!("🛡 {blocked}")
-            } else {
-                "🛡 OFF".to_string()
-            };
-            let shield_color = if shield_active { p.shield_on } else { p.shield_off };
-            draw_text(mem_dc, &shield_text, ui.shield_rect, shield_color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-            // Kebab menu button (⋮)
-            SelectObject(mem_dc, font_ui.into());
-            draw_button(mem_dc, ui.menu_rect, "⋮", self.hover_target == HitTarget::Menu, &p);
-            if lite_active {
-                draw_dot(mem_dc, ui.menu_rect.right - 5, ui.menu_rect.top + 5, 2, p.lite_on);
-            }
-
-            // Progress bar
-            if is_loading {
-                fill_rect(mem_dc, ui.progress_rect, if self.is_private { p.private_accent } else { p.accent });
-            } else {
-                fill_rect(mem_dc, ui.progress_rect, if self.is_private { p.private_accent } else { p.border });
-            }
-
-            // Bookmarks bar
-            if let Some(bm_bar) = ui.bookmarks_bar_rect {
-                fill_rect(mem_dc, bm_bar, p.surface);
-                draw_hline(mem_dc, bm_bar.left, bm_bar.right, bm_bar.bottom - 1, p.border);
-                SelectObject(mem_dc, font_small.into());
-
-                if self.bookmark_bar_items.is_empty() {
-                    let hint_right = ui
-                        .bookmark_bar_manage_rect
-                        .map(|r| r.left - 8)
-                        .unwrap_or(bm_bar.right - 8);
-                    draw_text(
-                        mem_dc,
-                        "★ ブックマークバー（★ボタンで追加 / 右端「📂 管理」でフォルダ整理）",
-                        Rect::new(bm_bar.left + 10, bm_bar.top, hint_right, bm_bar.bottom),
-                        p.text_muted,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                } else {
-                    for (idx, r) in ui.bookmark_bar_item_rects.iter().enumerate() {
-                        let Some(entry) = self.bookmark_bar_items.get(idx) else {
-                            break;
-                        };
-                        let hovered = self.hover_target == HitTarget::BookmarkBarItem(idx);
-                        if hovered {
-                            fill_rect(mem_dc, *r, p.tab_hover);
-                            draw_rect_border(mem_dc, *r, p.border);
-                        }
-                        let (label, color) = match entry {
-                            BookmarkBarEntry::Folder { name, .. } => {
-                                (format!("📁 {name}"), p.accent)
-                            }
-                            BookmarkBarEntry::Bookmark { title, .. } => {
-                                (format!("★ {title}"), p.text)
-                            }
-                        };
-                        draw_text(
-                            mem_dc,
-                            &label,
-                            Rect::new(r.left + 6, r.top, r.right - 6, r.bottom),
-                            color,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                        );
-                    }
-                }
-
-                if let Some(mgr_r) = ui.bookmark_bar_manage_rect {
-                    let hovered = self.hover_target == HitTarget::BookmarkBarManage;
-                    fill_rect(mem_dc, mgr_r, if hovered { p.tab_hover } else { p.tab_active });
-                    draw_rect_border(mem_dc, mgr_r, p.border);
-                    draw_text(
-                        mem_dc,
-                        "📂 管理",
-                        mgr_r,
-                        p.text,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
-                }
-                SelectObject(mem_dc, font_ui.into());
-            }
-
-            // Find in page bar
-            if let (Some(bar_r), Some(box_r), Some(count_r), Some(prev_r), Some(next_r), Some(close_r)) = (
-                ui.find_bar_rect,
-                ui.find_box_rect,
-                ui.find_count_rect,
-                ui.find_prev_rect,
-                ui.find_next_rect,
-                ui.find_close_rect,
-            ) {
-                fill_rect(mem_dc, bar_r, p.surface);
-                draw_hline(mem_dc, bar_r.left, bar_r.right, bar_r.bottom - 1, p.border);
-                fill_rect(mem_dc, box_r, p.address_bg);
-                draw_rect_border(mem_dc, box_r, p.accent);
-
-                if !self.find_query.is_empty() {
-                    SelectObject(mem_dc, font_small.into());
-                    let (count_text, count_color) = if self.find_match_total == 0 {
-                        ("0 / 0".to_string(), p.find_nomatch)
-                    } else {
+pub(crate) fn adblock_badge_state(active_url: &str) -> (bool, bool) {
+    APP_CTX.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|b| {
+                b.as_ref().and_then(|a| {
+                    a.try_borrow().ok().map(|app| {
                         (
-                            format!("{} / {}", self.find_match_current, self.find_match_total),
-                            p.text,
+                            app.adblock.is_shield_active_for(active_url),
+                            app.adblock.is_lite_mode(),
                         )
-                    };
-                    draw_text(
-                        mem_dc,
-                        &count_text,
-                        count_r,
-                        count_color,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
-                    SelectObject(mem_dc, font_ui.into());
-                }
-
-                draw_button(mem_dc, prev_r, "↑", self.hover_target == HitTarget::FindPrev, &p);
-                draw_button(mem_dc, next_r, "↓", self.hover_target == HitTarget::FindNext, &p);
-                draw_button(mem_dc, close_r, "×", self.hover_target == HitTarget::FindClose, &p);
-            }
-
-            // Bottom parallel download bar
-            if let (Some(bar_r), Some(act_r), Some(close_r)) = (
-                ui.download_bar_rect,
-                ui.download_action_rect,
-                ui.download_close_rect,
-            ) {
-                fill_rect(mem_dc, bar_r, p.surface);
-                draw_hline(mem_dc, bar_r.left, bar_r.right, bar_r.top, p.border);
-
-                if let Some(entry) = get_downloader().and_then(|d| d.latest()) {
-                    // Progress fill along bottom 3px of download bar
-                    if let Some(tot) = entry.total {
-                        if tot > 0 {
-                            let ratio = (entry.received as f64 / tot as f64).clamp(0.0, 1.0);
-                            let fill_w = (bar_r.width() as f64 * ratio) as i32;
-                            let bar_color = match entry.status {
-                                DownloadStatus::Completed => p.shield_on,
-                                DownloadStatus::Failed(_) => p.find_nomatch,
-                                _ => p.accent,
-                            };
-                            fill_rect(
-                                mem_dc,
-                                Rect::new(bar_r.left, bar_r.bottom - 3, bar_r.left + fill_w, bar_r.bottom),
-                                bar_color,
-                            );
-                        }
-                    }
-
-                    SelectObject(mem_dc, font_small.into());
-                    let badge_r = Rect::new(bar_r.left + 8, bar_r.top + 6, bar_r.left + 56, bar_r.bottom - 6);
-                    let badge_txt = if entry.chunks > 1 {
-                        format!("{}x 並列", entry.chunks)
-                    } else {
-                        "1x DL".to_string()
-                    };
-                    let badge_col = if entry.chunks > 1 { p.shield_on } else { p.text_muted };
-                    draw_rect_border(mem_dc, badge_r, badge_col);
-                    draw_text(
-                        mem_dc,
-                        &badge_txt,
-                        badge_r,
-                        badge_col,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
-
-                    SelectObject(mem_dc, font_ui.into());
-                    let status_text = match &entry.status {
-                        DownloadStatus::Running => {
-                            let rec = format_bytes(entry.received);
-                            let tot = entry
-                                .total
-                                .map(format_bytes)
-                                .unwrap_or_else(|| "?".to_string());
-                            let spd = format_bytes(entry.speed_bps);
-                            format!("{} — {rec} / {tot} ({spd}/s)", entry.filename)
-                        }
-                        DownloadStatus::Completed => {
-                            format!("{} — 完了 ({})", entry.filename, format_bytes(entry.received))
-                        }
-                        DownloadStatus::Canceled => format!("{} — キャンセル", entry.filename),
-                        DownloadStatus::Failed(err) => {
-                            format!("{} — 失敗: {err}", entry.filename)
-                        }
-                    };
-                    let info_r = Rect::new(badge_r.right + 10, bar_r.top, act_r.left - 8, bar_r.bottom);
-                    draw_text(
-                        mem_dc,
-                        &status_text,
-                        info_r,
-                        p.text,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-
-                    SelectObject(mem_dc, font_small.into());
-                    match entry.status {
-                        DownloadStatus::Running => {
-                            draw_button(mem_dc, act_r, "中止", self.hover_target == HitTarget::DownloadAction, &p);
-                        }
-                        DownloadStatus::Completed => {
-                            draw_button(mem_dc, act_r, "フォルダを開く", self.hover_target == HitTarget::DownloadAction, &p);
-                        }
-                        _ => {}
-                    }
-                }
-                SelectObject(mem_dc, font_ui.into());
-                draw_button(mem_dc, close_r, "×", self.hover_target == HitTarget::DownloadClose, &p);
-            }
-
-            // Frozen tab / window overlay inside webview area
-            let active_lifecycle = self.tabs.active_tab().map(|t| t.lifecycle);
-            let show_frozen_overlay = self.is_frozen
-                || matches!(
-                    active_lifecycle,
-                    Some(TabLifecycle::Suspended | TabLifecycle::Discarded)
-                );
-            if show_frozen_overlay && ui.webview_rect.width() > 80 {
-                fill_rect(mem_dc, ui.webview_rect, p.bg);
-                let cx = (ui.webview_rect.left + ui.webview_rect.right) / 2;
-                let cy = (ui.webview_rect.top + ui.webview_rect.bottom) / 2;
-                let card = Rect::new(cx - 220, cy - 52, cx + 220, cy + 52);
-                fill_rect(mem_dc, card, p.surface);
-                draw_rect_border(mem_dc, card, p.accent);
-                let (title_txt, sub_txt) = if self.is_frozen {
-                    (
-                        "❄ ウィンドウは凍結中です",
-                        "クリック または 右上の「❄ 復帰」で再開できます（Shift+❄で完全解放）",
-                    )
-                } else if active_lifecycle == Some(TabLifecycle::Discarded) {
-                    (
-                        "🧊 このタブは完全凍結中です（メモリ解放済み）",
-                        "クリックするとページを再読み込みして復帰します",
-                    )
-                } else {
-                    (
-                        "❄ このタブは軽凍結中です（高速復帰可能）",
-                        "クリックで即座に復帰 / もう一度 ❄ でメモリ完全解放",
-                    )
-                };
-                SelectObject(mem_dc, font_ui.into());
-                draw_text(
-                    mem_dc,
-                    title_txt,
-                    Rect::new(card.left + 12, card.top + 14, card.right - 12, card.top + 48),
-                    p.accent,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-                SelectObject(mem_dc, font_small.into());
-                draw_text(
-                    mem_dc,
-                    sub_txt,
-                    Rect::new(card.left + 12, card.top + 50, card.right - 12, card.bottom - 14),
-                    p.text_muted,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-            }
-
-            let _ = BitBlt(hdc_screen, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
-            SelectObject(mem_dc, old_font);
-            SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(mem_dc);
-        }
-    }
+                    })
+                })
+            })
+            .unwrap_or((true, false))
+    })
 }
 
-unsafe fn fill_rect(hdc: HDC, r: Rect, color: COLORREF) {
-    unsafe {
-        let brush = CreateSolidBrush(color);
-        let wr = RECT {
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
-        };
-        FillRect(hdc, &wr, brush);
-        let _ = DeleteObject(brush.into());
-    }
-}
-
-unsafe fn draw_rect_border(hdc: HDC, r: Rect, color: COLORREF) {
-    unsafe {
-        let brush = CreateSolidBrush(color);
-        let wr = RECT {
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
-        };
-        FrameRect(hdc, &wr, brush);
-        let _ = DeleteObject(brush.into());
-    }
-}
-
-unsafe fn draw_hline(hdc: HDC, x1: i32, x2: i32, y: i32, color: COLORREF) {
-    unsafe {
-        let pen = CreatePen(PS_SOLID, 1, color);
-        let old = SelectObject(hdc, pen.into());
-        let _ = MoveToEx(hdc, x1, y, None);
-        let _ = LineTo(hdc, x2, y);
-        SelectObject(hdc, old);
-        let _ = DeleteObject(pen.into());
-    }
-}
-
-unsafe fn draw_vline(hdc: HDC, x: i32, y1: i32, y2: i32, color: COLORREF) {
-    unsafe {
-        let pen = CreatePen(PS_SOLID, 1, color);
-        let old = SelectObject(hdc, pen.into());
-        let _ = MoveToEx(hdc, x, y1, None);
-        let _ = LineTo(hdc, x, y2);
-        SelectObject(hdc, old);
-        let _ = DeleteObject(pen.into());
-    }
-}
-
-unsafe fn draw_dot(hdc: HDC, cx: i32, cy: i32, r: i32, color: COLORREF) {
-    unsafe {
-        let brush = CreateSolidBrush(color);
-        let pen = CreatePen(PS_SOLID, 1, color);
-        let ob = SelectObject(hdc, brush.into());
-        let op = SelectObject(hdc, pen.into());
-        let _ = Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        let _ = DeleteObject(brush.into());
-        let _ = DeleteObject(pen.into());
-    }
-}
-
-unsafe fn draw_text(
-    hdc: HDC,
-    text: &str,
-    r: Rect,
-    color: COLORREF,
-    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
-) {
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    if wide.is_empty() {
-        return;
-    }
-    let mut wr = RECT {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    };
-    unsafe {
-        SetTextColor(hdc, color);
-        DrawTextW(hdc, &mut wide, &mut wr, flags | DT_NOPREFIX);
-    }
-}
-
-unsafe fn draw_button(hdc: HDC, r: Rect, text: &str, hovered: bool, p: &Palette) {
-    unsafe {
-        let bg = if hovered { p.tab_hover } else { p.surface };
-        fill_rect(hdc, r, bg);
-        draw_rect_border(hdc, r, p.border);
-        draw_text(hdc, text, r, p.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-}
-
-unsafe fn draw_nav_button(
-    hdc: HDC,
-    r: Rect,
-    text: &str,
-    enabled: bool,
-    hovered: bool,
-    p: &Palette,
-) {
-    unsafe {
-        let bg = if hovered && enabled {
-            p.tab_hover
-        } else {
-            p.surface
-        };
-        fill_rect(hdc, r, bg);
-        let color = if enabled { p.text } else { p.text_muted };
-        draw_text(hdc, text, r, color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
+fn adblock_badge_and_eco_state(active_url: &str) -> (bool, bool) {
+    APP_CTX.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|b| {
+                b.as_ref().and_then(|a| {
+                    a.try_borrow().ok().map(|app| {
+                        (
+                            app.adblock.is_shield_active_for(active_url),
+                            app.adblock.is_eco_media_mode(),
+                        )
+                    })
+                })
+            })
+            .unwrap_or((true, false))
+    })
 }
 
 fn find_window(hwnd: HWND) -> Option<Rc<RefCell<BrowserWindow>>> {
@@ -3443,7 +3092,7 @@ fn find_window(hwnd: HWND) -> Option<Rc<RefCell<BrowserWindow>>> {
     })
 }
 
-fn get_storage() -> Option<Storage> {
+pub(crate) fn get_storage() -> Option<Storage> {
     APP_CTX.with(|cell| {
         let b = cell.try_borrow().ok()?;
         let app = b.as_ref()?.try_borrow().ok()?;
@@ -3451,7 +3100,7 @@ fn get_storage() -> Option<Storage> {
     })
 }
 
-fn get_downloader() -> Option<DownloadManager> {
+pub(crate) fn get_downloader() -> Option<DownloadManager> {
     APP_CTX.with(|cell| {
         let b = cell.try_borrow().ok()?;
         let app = b.as_ref()?.try_borrow().ok()?;
@@ -3620,19 +3269,6 @@ fn update_title_in_storage(url: &str, title: &str) {
     if let Some(st) = get_storage() {
         st.update_title(url, title);
     }
-}
-
-fn get_xy(lparam: LPARAM) -> (i32, i32) {
-    let x = (lparam.0 & 0xFFFF) as i16 as i32;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-    (x, y)
-}
-
-fn read_edit_text(hwnd: HWND) -> String {
-    let len = unsafe { GetWindowTextLengthW(hwnd) };
-    let mut buf = vec![0u16; (len + 1).max(1) as usize];
-    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
-    String::from_utf16_lossy(&buf[..copied])
 }
 
 unsafe extern "system" fn find_edit_subclass_proc(
@@ -3855,6 +3491,29 @@ unsafe extern "system" fn window_proc(
         WM_SIZE => {
             if let Some(win_rc) = find_window(hwnd) {
                 if let Ok(mut w) = win_rc.try_borrow_mut() {
+                    if wparam.0 == SIZE_MINIMIZED as usize {
+                        w.is_minimized = true;
+                        for wv in w.webviews.values() {
+                            wv.set_visible(false);
+                        }
+                        trim_process_working_set();
+                        return LRESULT(0);
+                    }
+                    if w.is_minimized {
+                        w.is_minimized = false;
+                        if !w.is_frozen {
+                            let active_opt = w
+                                .tabs
+                                .active_tab()
+                                .filter(|t| t.lifecycle == TabLifecycle::Active)
+                                .map(|t| t.id);
+                            if let Some(active_id) = active_opt {
+                                if let Some(wv) = w.webviews.get(&active_id) {
+                                    wv.set_visible(true);
+                                }
+                            }
+                        }
+                    }
                     if let Some(ref ac) = w.autocomplete {
                         ac.hide();
                     }
@@ -4039,24 +3698,6 @@ unsafe extern "system" fn window_proc(
                     }
                     HitTarget::ZoomReset => {
                         BrowserWindow::handle_shortcut(&win_rc, ShortcutAction::ZoomReset)
-                    }
-                    HitTarget::Shield => {
-                        let active_url = win_rc
-                            .borrow()
-                            .tabs
-                            .active_tab()
-                            .map(|t| t.url.clone())
-                            .unwrap_or_default();
-                        if let Some(domain) = extract_domain(&active_url) {
-                            APP_CTX.with(|cell| {
-                                if let Some(app_rc) = cell.borrow().as_ref() {
-                                    let app = app_rc.borrow();
-                                    app.adblock.toggle_domain(&domain);
-                                }
-                            });
-                            BrowserWindow::handle_shortcut(&win_rc, ShortcutAction::Reload);
-                            win_rc.borrow().repaint();
-                        }
                     }
                     HitTarget::Menu => BrowserWindow::toggle_kebab_menu(&win_rc),
                     HitTarget::FindPrev => {
@@ -4308,6 +3949,12 @@ unsafe extern "system" fn window_proc(
             }
             return LRESULT(0);
         }
+        WM_HAYABUSA_PERFORMANCE_ACTION => {
+            if let Some(win_rc) = find_window(hwnd) {
+                BrowserWindow::handle_performance_action(&win_rc);
+            }
+            return LRESULT(0);
+        }
         WM_HAYABUSA_GM_XHR_DONE => {
             if let Some(win_rc) = find_window(hwnd) {
                 BrowserWindow::apply_pending_gm_xhr(&win_rc);
@@ -4413,7 +4060,6 @@ unsafe extern "system" fn window_proc(
                     }
                     if app.windows.is_empty() {
                         app.companion.stop();
-                        app.config.adblock_whitelist = app.adblock.export_whitelist();
                         app.config.save();
                         return true;
                     }

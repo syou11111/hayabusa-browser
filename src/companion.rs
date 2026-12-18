@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 #[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 #[cfg(windows)]
@@ -182,13 +182,24 @@ fn detect_lan_ip() -> String {
 }
 
 fn generate_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(123456789);
-    let pid = std::process::id() as u128;
-    let mixed = nanos ^ (pid.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    format!("{:016x}", mixed as u64)
+    let mut bytes = [0u8; 24];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(123456789);
+        let pid = std::process::id() as u128;
+        let mixed = nanos ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (mixed >> ((i % 16) * 8)) as u8;
+        }
+    }
+    let mut out = String::with_capacity(48);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 pub fn extract_query_token(target: &str) -> Option<&str> {
@@ -212,7 +223,9 @@ fn handle_client(mut stream: TcpStream, inner: &Arc<SharedCompanion>, on_cmd: &(
     };
 
     let expected_token = inner.token.lock().map(|g| g.clone()).unwrap_or_default();
-    if extract_query_token(&target) != Some(expected_token.as_str()) {
+    if !extract_query_token(&target)
+        .is_some_and(|t| crate::userscript::constant_time_eq(t, &expected_token))
+    {
         write_response(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"Forbidden");
         return;
     }
@@ -486,5 +499,14 @@ mod tests {
     fn generates_qr_matrix() {
         let code = qrcode::QrCode::new(b"http://192.168.1.10:54321/?t=abcdef0123456789").unwrap();
         assert!(code.width() >= 21);
+    }
+
+    #[test]
+    fn generates_csprng_tokens() {
+        let t1 = generate_token();
+        let t2 = generate_token();
+        assert_eq!(t1.len(), 48);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
     }
 }

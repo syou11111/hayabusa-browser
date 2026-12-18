@@ -3,7 +3,7 @@ use super::{
     draw_rect_border, draw_text, ensure_popup_classes, fill_rect, read_edit_text,
 };
 use crate::config::ThemeMode;
-use crate::extension::ExtensionSummary;
+use crate::extension::{ExtensionSummary, UBLOCK_ORIGIN_LITE_CWS_ID};
 use crate::ui::hit_test::Rect;
 use crate::ui::theme::Palette;
 use std::cell::RefCell;
@@ -40,7 +40,7 @@ thread_local! {
 // Chrome Extensions Manager Popup (Ctrl+Shift+E / Kebab Menu)
 // ============================================================================
 
-const EXT_W: i32 = 500;
+const EXT_W: i32 = 560;
 const EXT_HEADER_H: i32 = 66;
 const EXT_ROW_H: i32 = 46;
 const EXT_MAX_ROWS: usize = 9;
@@ -60,6 +60,7 @@ pub enum ExtensionPopupAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExtHover {
     None,
+    UboBtn,
     FolderBtn,
     CwsBtn,
     ReloadBtn,
@@ -317,6 +318,10 @@ impl ExtensionsPopup {
     }
 }
 
+fn ext_ubo_rect() -> Rect {
+    Rect::new(EXT_W - 344, 8, EXT_W - 252, 30)
+}
+
 fn ext_folder_rect() -> Rect {
     Rect::new(EXT_W - 246, 8, EXT_W - 170, 30)
 }
@@ -338,6 +343,9 @@ fn ext_ui_rect(row_top: i32) -> Rect {
 }
 
 fn ext_hit_test(st: &ExtensionsState, x: i32, y: i32) -> ExtHover {
+    if ext_ubo_rect().contains(x, y) {
+        return ExtHover::UboBtn;
+    }
     if ext_folder_rect().contains(x, y) {
         return ExtHover::FolderBtn;
     }
@@ -540,6 +548,11 @@ pub(super) unsafe extern "system" fn extensions_window_proc(
                 let mut close_edit = false;
                 let mut action = None;
                 match ext_hit_test(&st, x, y) {
+                    ExtHover::UboBtn => {
+                        action = Some(ExtensionPopupAction::InstallCws(
+                            UBLOCK_ORIGIN_LITE_CWS_ID.to_string(),
+                        ));
+                    }
                     ExtHover::FolderBtn => action = Some(ExtensionPopupAction::OpenFolder),
                     ExtHover::CwsBtn => {
                         st.entering_cws = !st.entering_cws;
@@ -659,27 +672,43 @@ fn paint_extensions(hdc_screen: HDC, st: &ExtensionsState) {
         draw_text(
             mem_dc,
             &hdr,
-            Rect::new(12, 8, EXT_W - 252, 30),
+            Rect::new(12, 8, EXT_W - 350, 30),
             p.accent,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
+        let ubo_installed = st.items.iter().any(|e| e.id == UBLOCK_ORIGIN_LITE_CWS_ID);
+        let ubo_lbl = if ubo_installed { "🛡 uBO 済" } else { "🛡 uBO Lite" };
+
         SelectObject(mem_dc, st.font_small.into());
-        for (r, lbl, active) in [
-            (ext_folder_rect(), "📂 フォルダ", st.hover == ExtHover::FolderBtn),
+        for (r, lbl, active, accent_border) in [
+            (
+                ext_ubo_rect(),
+                ubo_lbl,
+                st.hover == ExtHover::UboBtn,
+                !ubo_installed,
+            ),
+            (
+                ext_folder_rect(),
+                "📂 フォルダ",
+                st.hover == ExtHover::FolderBtn,
+                false,
+            ),
             (
                 ext_cws_rect(),
                 "+ CWS導入",
                 st.entering_cws || st.hover == ExtHover::CwsBtn,
+                st.entering_cws,
             ),
-            (ext_reload_rect(), "🔄 再読込", st.hover == ExtHover::ReloadBtn),
+            (
+                ext_reload_rect(),
+                "🔄 再読込",
+                st.hover == ExtHover::ReloadBtn,
+                false,
+            ),
         ] {
             fill_rect(mem_dc, r, if active { p.tab_hover } else { p.tab_active });
-            draw_rect_border(
-                mem_dc,
-                r,
-                if lbl == "+ CWS導入" && st.entering_cws { p.accent } else { p.border },
-            );
+            draw_rect_border(mem_dc, r, if accent_border { p.accent } else { p.border });
             draw_text(mem_dc, lbl, r, p.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
 
