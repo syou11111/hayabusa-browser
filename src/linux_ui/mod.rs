@@ -2093,10 +2093,10 @@ fn handle_gm_message(win_rc: &Rc<RefCell<BrowserWindow>>, tab_id: TabId, raw: &s
         return;
     };
     match msg {
-        GmWebMessage::Clipboard { text } => {
+        GmWebMessage::Clipboard { text, .. } => {
             crate::clipboard::set_clipboard_text(&text);
         }
-        GmWebMessage::OpenTab { url, active } => {
+        GmWebMessage::OpenTab { url, active, .. } => {
             if url.starts_with("http://") || url.starts_with("https://") {
                 new_tab(win_rc, url, active);
             }
@@ -2107,6 +2107,7 @@ fn handle_gm_message(win_rc: &Rc<RefCell<BrowserWindow>>, tab_id: TabId, raw: &s
             url,
             headers,
             data,
+            ..
         } => {
             let pending = win_rc.borrow().app.pending_gm_xhr.clone();
             std::thread::spawn(move || {

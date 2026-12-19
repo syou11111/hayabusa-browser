@@ -28,7 +28,7 @@ INSTALLED_KB=$(du -ks "$STAGE/deb/usr" | awk '{print $1}')
 
 cat > "$STAGE/deb/DEBIAN/control" <<EOF
 Package: hayabusa-browser
-Version: 0.1.0
+Version: 0.2.0
 Section: web
 Priority: optional
 Architecture: amd64
@@ -65,7 +65,7 @@ fi
 EOF
 chmod 755 "$STAGE/deb/DEBIAN/postrm"
 
-dpkg-deb --build --root-owner-group "$STAGE/deb" "$DIST_DIR/hayabusa-browser_0.1.0_amd64.deb"
+dpkg-deb --build --root-owner-group "$STAGE/deb" "$DIST_DIR/hayabusa-browser_0.2.0_amd64.deb"
 
 # Stage portable .tar.gz
 TAR_ROOT="$STAGE/tar/hayabusa-browser-linux-x86_64"
@@ -79,4 +79,4 @@ chmod 755 "$TAR_ROOT/install.sh" "$TAR_ROOT/uninstall.sh"
 tar -C "$STAGE/tar" -czf "$DIST_DIR/hayabusa-browser-linux-x86_64.tar.gz" hayabusa-browser-linux-x86_64
 rm -rf "$STAGE"
 
-ls -lh "$DIST_DIR/hayabusa-browser_0.1.0_amd64.deb" "$DIST_DIR/hayabusa-browser-linux-x86_64.tar.gz"
+ls -lh "$DIST_DIR/hayabusa-browser_0.2.0_amd64.deb" "$DIST_DIR/hayabusa-browser-linux-x86_64.tar.gz"
