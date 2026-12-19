@@ -20,12 +20,12 @@ Windows 版（Win32 + WebView2）および Linux / Xubuntu 版（GTK3 + WebKit2G
 ## インストール
 
 ### Windows
-[Releases](https://github.com/syou11111/hayabusa-browser/releases/tag/v0.1.0) から `HayabusaBrowser-Setup.exe` をダウンロードして実行してください。
+[Releases](https://github.com/syou11111/hayabusa-browser/releases/tag/v0.2.0) から `HayabusaBrowser-Setup.exe` をダウンロードして実行してください。
 
 ### Linux (Xubuntu / Ubuntu 24.04+)
 ```bash
 # .deb パッケージ（推奨）
-sudo apt install ./hayabusa-browser_0.1.0_amd64.deb
+sudo apt install ./hayabusa-browser_0.2.0_amd64.deb
 
 # または .tar.gz（sudo 不要）
 tar -xzf hayabusa-browser-linux-x86_64.tar.gz
